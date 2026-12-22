@@ -496,21 +496,48 @@ def iter_chunk_rows(cache_path: str, min_cx: Optional[int] = None, max_cx: Optio
         yield int(row[0]), int(row[1]), bytes(row[2]), bytes(row[3]) if row[3] is not None else None
 
 
+_SURFACE_PAYLOAD_MAGIC = b"TMS1"
+_SURFACE_SHAPE = (16, 16)
+_SURFACE_ARRAY_BYTES = 16 * 16
+_SURFACE_PAYLOAD_SIZE = 4 + (16 * 16 * (4 + 4 + 2 + 2 + 1 + 1))
+
+
 def encode_surface_payload(top_id: np.ndarray, top_y: np.ndarray, top_found: np.ndarray, dry_id: np.ndarray, dry_y: np.ndarray, dry_found: np.ndarray) -> bytes:
-    bio = io.BytesIO()
-    np.savez_compressed(
-        bio,
-        top_id=top_id,
-        top_y=top_y,
-        top_found=top_found,
-        dry_id=dry_id,
-        dry_y=dry_y,
-        dry_found=dry_found,
+    arrays = (
+        (top_id, np.dtype("<u4")),
+        (dry_id, np.dtype("<u4")),
+        (top_y, np.dtype("<i2")),
+        (dry_y, np.dtype("<i2")),
+        (top_found, np.dtype("u1")),
+        (dry_found, np.dtype("u1")),
     )
-    return bio.getvalue()
+    return _SURFACE_PAYLOAD_MAGIC + b"".join(
+        np.ascontiguousarray(array, dtype=dtype).reshape(_SURFACE_SHAPE).tobytes()
+        for array, dtype in arrays
+    )
 
 
 def decode_surface_payload(payload: bytes) -> Dict[str, np.ndarray]:
+    if payload[:4] == _SURFACE_PAYLOAD_MAGIC:
+        if len(payload) != _SURFACE_PAYLOAD_SIZE:
+            raise ValueError(
+                f"Invalid TMS1 surface payload size: expected {_SURFACE_PAYLOAD_SIZE}, got {len(payload)}"
+            )
+        specs = (
+            ("top_id", np.dtype("<u4")),
+            ("dry_id", np.dtype("<u4")),
+            ("top_y", np.dtype("<i2")),
+            ("dry_y", np.dtype("<i2")),
+            ("top_found", np.dtype("u1")),
+            ("dry_found", np.dtype("u1")),
+        )
+        offset = 4
+        decoded: Dict[str, np.ndarray] = {}
+        for key, dtype in specs:
+            size = _SURFACE_ARRAY_BYTES * dtype.itemsize
+            decoded[key] = np.frombuffer(payload, dtype=dtype, count=_SURFACE_ARRAY_BYTES, offset=offset).reshape(_SURFACE_SHAPE).copy()
+            offset += size
+        return decoded
     with np.load(io.BytesIO(payload), allow_pickle=False) as data:
         return {key: data[key] for key in data.files}
 

@@ -205,6 +205,16 @@ tm4mc_settings.json
 .cursorignore
 .cursorindexingignore
 
+# Local AI context exports and generated build artifacts
+build_icon_test*/
+.VSCodeCounter/
+Output/
+phase2_compare/
+*.toc
+*.pkg
+*.bak
+ai_*.txt
+
 # Marimo
 marimo/_static/
 marimo/_lsp/

@@ -7,6 +7,30 @@
   ],
   "settings": {
     "git.openRepositoryInParentFolders": "never",
-    "chat.agent.maxRequests": 100
+    "chat.agent.maxRequests": 100,
+    "search.exclude": {
+      "**/palette.json": true,
+      "**/palette_map_wiki.json": true,
+      "**/java_texture_avg_palette.csv": true,
+      "**/build_icon_test*/**": true,
+      "**/.VSCodeCounter/**": true,
+      "**/Output/**": true,
+      "**/dist/**": true,
+      "**/build/**": true,
+      "**/ai_*.txt": true,
+      "**/*.wmtt4mc": true
+    },
+    "files.watcherExclude": {
+      "**/palette.json": true,
+      "**/palette_map_wiki.json": true,
+      "**/java_texture_avg_palette.csv": true,
+      "**/build_icon_test*/**": true,
+      "**/.VSCodeCounter/**": true,
+      "**/Output/**": true,
+      "**/dist/**": true,
+      "**/build/**": true,
+      "**/ai_*.txt": true,
+      "**/*.wmtt4mc": true
+    }
   }
 }

@@ -103,8 +103,8 @@
   },
   "import_test": {
     "status": "success",
-    "version": "1.7.1",
-    "build": "2026.06.16.02",
+    "version": "1.8.0",
+    "build": "2026.12.22.01",
     "issues": [],
     "recommendations": []
   }

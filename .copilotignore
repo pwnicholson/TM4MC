@@ -1,0 +1,14 @@
+**/palette.json
+**/palette_map_wiki.json
+**/java_texture_avg_palette.csv
+build_icon_test*/**
+**/.VSCodeCounter/**
+**/Output/**
+**/dist/**
+**/build/**
+phase2_compare/
+*.toc
+*.pkg
+*.bak
+**/*.wmtt4mc
+**/ai_*.txt

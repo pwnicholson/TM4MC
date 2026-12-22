@@ -33,6 +33,7 @@ except Exception:
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import queue
+from contextlib import contextmanager
 
 
 _DEFAULT_EXCEPTHOOK = sys.__excepthook__
@@ -84,6 +85,7 @@ from tm4mc_cache import (
     sidecar_cache_path,
     snapshot_stem,
 )
+from tm4mc_scanner import scan_chunk_vectorized
 
 # === Palette stubs (prevent NameError) ===
 WOOD_MATERIAL_PALETTE = {}
@@ -1321,7 +1323,7 @@ def _get_next_build_number() -> str:
     })
     return f"{today}.{build_num:02d}"
 
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.8.0"
 # Build number increments per code change (and can be force-bumped with TM4MC_FORCE_BUILD_BUMP=1).
 APP_BUILD = _get_next_build_number()
 APP_ABBR = "TM4MC"
@@ -3792,12 +3794,120 @@ def _score_world_root_path(root: str) -> float:
         return 0.0
 
 
-def unzip_world_find_roots(zip_path: str, out_dir: str) -> Tuple[str, List[str]]:
+@contextmanager
+def _bounded_archive_extract_slot(cancel_event: Optional[Any] = None, limit: int = 4):
+    slot_dir = os.path.join(tempfile.gettempdir(), "tm4mc_extract_slots")
+    os.makedirs(slot_dir, exist_ok=True)
+    slot_path = None
+    while slot_path is None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError("Cancelled while waiting to extract a world archive.")
+        for slot in range(max(1, int(limit))):
+            candidate = os.path.join(slot_dir, f"slot_{slot}.lock")
+            try:
+                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(fd, "w", encoding="ascii") as marker:
+                    marker.write(f"{os.getpid()} {time.time()}\n")
+                slot_path = candidate
+                break
+            except FileExistsError:
+                stale_lock = False
+                try:
+                    with open(candidate, "r", encoding="ascii") as marker:
+                        pid = int(marker.read().split()[0])
+                    try:
+                        import psutil
+                        stale_lock = not psutil.pid_exists(pid)
+                    except Exception:
+                        stale_lock = time.time() - os.path.getmtime(candidate) > 900
+                except OSError:
+                    pass
+                except (ValueError, IndexError):
+                    try:
+                        stale_lock = time.time() - os.path.getmtime(candidate) > 900
+                    except OSError:
+                        pass
+                if stale_lock:
+                    try:
+                        os.remove(candidate)
+                    except OSError:
+                        pass
+        if slot_path is None:
+            time.sleep(0.1)
+    try:
+        yield
+    finally:
+        try:
+            os.remove(slot_path)
+        except OSError:
+            pass
+
+
+def unzip_world_find_roots(
+    zip_path: str,
+    out_dir: str,
+    dimension: str = "",
+    cancel_event: Optional[Any] = None,
+) -> Tuple[str, List[str]]:
     extract_root = os.path.join(out_dir, "extracted")
     os.makedirs(extract_root, exist_ok=True)
 
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(extract_root)
+    with _bounded_archive_extract_slot(cancel_event):
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = [name for name in zf.namelist() if name and not name.endswith("/")]
+            java_archive = any(
+                any(part.lower() in {"region", "dim-1", "dim1"} for part in name.replace("\\", "/").split("/"))
+                for name in names
+            ) and not any("db" in name.replace("\\", "/").lower().split("/") for name in names)
+            level_roots = set()
+            for name in names:
+                parts = name.replace("\\", "/").split("/")
+                for index, part in enumerate(parts):
+                    if part.lower() == "level.dat":
+                        level_roots.add("/".join(parts[:index]))
+            normalized_dimension = _timelapse_dimension_to_id(dimension) if dimension else ""
+
+            def _skip_archive_member(name: str) -> bool:
+                parts = [part for part in name.replace("\\", "/").split("/") if part]
+                lower = [part.lower() for part in parts]
+                if any(part in {"datapacks", "db"} for part in lower):
+                    return False
+                if any(part in {"level.dat", "levelname.txt"} for part in lower):
+                    return False
+                if any(part in {"entities", "poi", "playerdata", "stats", "advancements"} for part in lower):
+                    return True
+                if not java_archive or not normalized_dimension:
+                    return False
+                for root in level_roots:
+                    prefix = [part for part in root.split("/") if part]
+                    if parts[:len(prefix)] != prefix:
+                        continue
+                    relative = parts[len(prefix):]
+                    rel_lower = [part.lower() for part in relative]
+                    if not rel_lower:
+                        continue
+                    if normalized_dimension == "minecraft:overworld":
+                        if rel_lower[0] in {"dim-1", "dim1"}:
+                            return True
+                    elif normalized_dimension == "minecraft:the_nether":
+                        if rel_lower[0] == "dim1" or rel_lower[0] == "region":
+                            return True
+                    elif normalized_dimension == "minecraft:the_end":
+                        if rel_lower[0] in {"dim-1", "region"}:
+                            return True
+                return False
+
+            for info in zf.infolist():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError("Cancelled during world archive extraction.")
+                if info.is_dir() or _skip_archive_member(info.filename):
+                    continue
+                target = os.path.join(extract_root, *info.filename.replace("\\", "/").split("/"))
+                if os.path.commonpath((os.path.abspath(extract_root), os.path.abspath(target))) != os.path.abspath(extract_root):
+                    continue
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with zf.open(info, "r") as source, open(target, "wb") as destination:
+                    shutil.copyfileobj(source, destination)
 
     candidates: List[Tuple[float, str]] = []
     for root, dirs, files in os.walk(extract_root):
@@ -4059,7 +4169,7 @@ def snapshot_loaded_chunk_coords(
     tmpdir = tempfile.mkdtemp(prefix="tm4mc_autocrop_")
     world0 = None
     try:
-        _tmp_root, candidates = _resolve_snapshot_world_roots(source_path, tmpdir)
+        _tmp_root, candidates = _resolve_snapshot_world_roots(source_path, tmpdir, dimension, cancel_event)
         if not candidates:
             raise RuntimeError("Could not find a world folder in archive/folder input.")
 
@@ -4559,11 +4669,16 @@ def is_world_archive_file(path: str) -> bool:
 
 
 
-def _resolve_snapshot_world_roots(source_path: str, out_dir: str) -> Tuple[Optional[str], List[str]]:
+def _resolve_snapshot_world_roots(
+    source_path: str,
+    out_dir: str,
+    dimension: str = "",
+    cancel_event: Optional[Any] = None,
+) -> Tuple[Optional[str], List[str]]:
     if is_world_folder(source_path):
         return None, [source_path]
     if os.path.isfile(source_path) and is_world_archive_file(source_path):
-        extract_root, candidates = unzip_world_find_roots(source_path, out_dir)
+        extract_root, candidates = unzip_world_find_roots(source_path, out_dir, dimension, cancel_event)
         return extract_root, candidates
     raise RuntimeError(f"Unsupported snapshot source: {source_path}")
 
@@ -4620,6 +4735,8 @@ def _scan_column_surface_and_segments(
                 current_raw = raw
                 current_top = y
                 current_bottom = y
+        elif top_found and dry_found:
+            break
 
     if include_segments and current_raw is not None:
         segments.append((current_top, current_bottom, current_raw))
@@ -4754,11 +4871,16 @@ def _cache_scan_one_chunk(coord: Tuple[int, int]) -> Tuple[int, int, Optional[Di
         return cx, cz, None
     if chunk is None:
         return cx, cz, None
-    return cx, cz, _scan_chunk_cache_arrays(
+    return cx, cz, scan_chunk_vectorized(
         chunk,
         _cache_worker_y_min,
         _cache_worker_y_max,
         _cache_worker_include_segments,
+        _raw_block_id,
+        normalize_block_id,
+        AIR_LIKE,
+        TRANSPARENT_LIKE,
+        WATER_LIKE,
     )
 
 
@@ -4777,6 +4899,8 @@ def build_snapshot_cache(
     target_preset: str = "",
     output_path: Optional[str] = None,
     ephemeral: bool = False,
+    world_root_override: Optional[str] = None,
+    chunk_coords_override: Optional[List[Tuple[int, int]]] = None,
 ) -> str:
     source_path = snapshot.raw_path or snapshot.path
     if is_cache_file(source_path):
@@ -4788,27 +4912,47 @@ def build_snapshot_cache(
 
     try:
         t0_total = time.time()
-        _tmp_root, candidates = _resolve_snapshot_world_roots(source_path, tmpdir)
-        if not candidates:
-            raise RuntimeError("Could not find a world folder to cache in archive/folder input.")
-
-        world_root = sorted(
-            [(r, _score_world_root_path(r)) for r in candidates],
-            key=lambda t: t[1], reverse=True
-        )[0][0]
+        if world_root_override:
+            world_root = world_root_override
+        else:
+            _tmp_root, candidates = _resolve_snapshot_world_roots(
+                source_path, tmpdir, dimension, cancel_event
+            )
+            if not candidates:
+                raise RuntimeError("Could not find a world folder to cache in archive/folder input.")
+            world_root = sorted(
+                [(r, _score_world_root_path(r)) for r in candidates],
+                key=lambda t: t[1], reverse=True
+            )[0][0]
         if amulet is None or not hasattr(amulet, "load_level"):
             raise RuntimeError("Amulet API unavailable. Cannot build cache.")
 
         # Open world once in the main process just to enumerate chunks.
         t0_load = time.time()
         world0 = amulet.load_level(world_root)
+        running_in_worker_process = multiprocessing.current_process().name != "MainProcess"
         dim_id = resolve_dimension_id(world0, dimension)
-        chunk_coords = world_all_chunk_coords(world0, dim_id)
+        chunk_coords = (
+            list(chunk_coords_override)
+            if chunk_coords_override is not None
+            else world_all_chunk_coords(world0, dim_id)
+        )
         if not chunk_coords:
             raise RuntimeError("No chunks found in the requested dimension.")
-        chunk_coords = sorted(chunk_coords, key=lambda t: (t[1], t[0]))
-        world0.close()
-        world0 = None
+        is_bedrock_world = os.path.isdir(os.path.join(world_root, "db"))
+        if is_bedrock_world:
+            import struct
+            chunk_coords = sorted(
+                chunk_coords,
+                key=lambda t: struct.pack("<ii", int(t[0]), int(t[1])),
+            )
+        else:
+            chunk_coords = sorted(
+                chunk_coords, key=lambda t: (t[0] >> 5, t[1] >> 5, t[1], t[0])
+            )
+        if not running_in_worker_process:
+            world0.close()
+            world0 = None
         t_load = time.time() - t0_load
 
         min_cx = min(cx for cx, _ in chunk_coords)
@@ -4832,6 +4976,9 @@ def build_snapshot_cache(
             max_cx = max(cx for cx, _ in chunk_coords)
             min_cz = min(cz for _, cz in chunk_coords)
             max_cz = max(cz for _, cz in chunk_coords)
+
+        if progress_cb is not None:
+            progress_cb(0, len(chunk_coords), 0.0)
 
         os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
 
@@ -4875,6 +5022,7 @@ def build_snapshot_cache(
 
         processed = 0
         written_chunks = 0
+        scan_stats = {"vectorized": 0, "empty_fast": 0, "fallback": 0}
         skipped_chunks: Dict[Tuple[int, int], str] = {}  # {(cx, cz): skip_reason}
         _written_cxs: List[int] = []  # actual written chunk X coords (for correcting bounding box)
         _written_czs: List[int] = []  # actual written chunk Z coords
@@ -4938,8 +5086,89 @@ def build_snapshot_cache(
             processed += 1
             if progress_cb is not None:
                 progress_cb(processed, total, processed / max(1, total))
-            if log_cb is not None and (processed == 1 or (processed % 200) == 0 or processed == total):
-                log_cb(f"Caching {snapshot.display_name}: chunk {processed}/{total}")
+            if log_cb is not None and (processed == 1 or (processed % 2000) == 0 or processed == total):
+                stats = (
+                    f" vectorized={scan_stats['vectorized'] + scan_stats['empty_fast']} "
+                    f"fallback={scan_stats['fallback']}"
+                    if running_in_worker_process else ""
+                )
+                elapsed = max(0.001, time.time() - t0_total)
+                rate = processed / elapsed
+                log_cb(
+                    f"Caching {snapshot.display_name}: chunk {processed}/{total} "
+                    f"rate={rate:.1f}/s elapsed={elapsed:.1f}s{stats}"
+                )
+
+        if running_in_worker_process:
+            if log_cb is not None:
+                log_cb(f"Scanning {total} chunks directly in cache worker process.")
+            chunk_getter = probe_chunk_getter(world0, dim_id, chunk_coords)
+            for chunk_index, (cx, cz) in enumerate(chunk_coords, start=1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError("Cancelled during cache build.")
+                try:
+                    chunk = chunk_getter(cx, cz)
+                    scanned = scan_chunk_vectorized(
+                        chunk,
+                        int(y_min),
+                        int(y_max),
+                        include_segments,
+                        _raw_block_id,
+                        normalize_block_id,
+                        AIR_LIKE,
+                        TRANSPARENT_LIKE,
+                        WATER_LIKE,
+                        scan_stats=scan_stats,
+                    ) if chunk is not None else None
+                    _process_scanned_chunk(cx, cz, scanned)
+                except Exception as exc:
+                    if stop_on_bad_chunk_data:
+                        raise RuntimeError(
+                            f"Bad chunk data while loading chunk ({cx},{cz}): {type(exc).__name__}: {exc}"
+                        ) from exc
+                    _process_scanned_chunk(cx, cz, None, skip_reason=f"chunk read error: {type(exc).__name__}")
+                finally:
+                    if chunk_index % 1024 == 0:
+                        try:
+                            world0.unload()
+                        except Exception:
+                            pass
+
+            finalize_extra = None
+            if _written_cxs:
+                actual_bounds = {
+                    "min_cx": min(_written_cxs),
+                    "max_cx": max(_written_cxs),
+                    "min_cz": min(_written_czs),
+                    "max_cz": max(_written_czs),
+                }
+                if actual_bounds != {"min_cx": min_cx, "max_cx": max_cx, "min_cz": min_cz, "max_cz": max_cz}:
+                    finalize_extra = actual_bounds
+            writer.finalize(extra_metadata=finalize_extra)
+            elapsed = max(0.001, time.time() - t0_total)
+            skipped_count = len(skipped_chunks)
+            skip_reason_counts: Dict[str, int] = {}
+            for reason in skipped_chunks.values():
+                skip_reason_counts[str(reason)] = skip_reason_counts.get(str(reason), 0) + 1
+            if stats_out is not None:
+                stats_out.update({
+                    "source": str(snapshot.display_name),
+                    "total_chunks": int(total),
+                    "chunks_written": int(written_chunks),
+                    "chunks_skipped": int(skipped_count),
+                    "skipped_percent": 100.0 * skipped_count / max(1, total),
+                    "skipped_by_reason": skip_reason_counts,
+                })
+            if log_cb is not None:
+                log_cb(
+                    f"Cache stats for {snapshot.display_name}: workers=1 (process pool) | "
+                    f"chunks_written={written_chunks}/{total} | chunks_skipped={skipped_count} | "
+                    f"vectorized={scan_stats['vectorized'] + scan_stats['empty_fast']} "
+                    f"fallback={scan_stats['fallback']} | "
+                    f"rate={written_chunks / elapsed:.1f} chunks/s | total={elapsed:.1f}s"
+                )
+                log_cb(f"Cache written: {cache_path}")
+            return cache_path
 
         retry_i = 0
         while pending_coords:
@@ -5195,6 +5424,409 @@ def build_snapshot_cache(
             pass
 
 
+class _FileCancelFlag:
+    def __init__(self, path: str):
+        self.path = path
+
+    def is_set(self) -> bool:
+        return os.path.exists(self.path)
+
+
+def _build_snapshot_cache_process(
+    snapshot: SnapshotInput,
+    cache_mode: str,
+    dimension: str,
+    y_min: int,
+    y_max: int,
+    stop_on_bad_chunk_data: bool,
+    output_path: str,
+    crop_bounds: Optional[Tuple[int, int, int, int]],
+    ephemeral: bool,
+    progress_path: str,
+    cancel_path: str,
+    log_path: str,
+    world_root_override: Optional[str] = None,
+    chunk_coords_override: Optional[List[Tuple[int, int]]] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Process-pool entry point: build one complete cache without nested pools."""
+    cancel_flag = _FileCancelFlag(cancel_path)
+
+    def log_line(message: str) -> None:
+        try:
+            with open(log_path, "a", encoding="utf-8") as stream:
+                stream.write(str(message).replace("\r\n", "\n") + "\n")
+        except OSError:
+            pass
+
+    def progress(current: int, total: int, fraction: float) -> None:
+        now = time.time()
+        last_write = getattr(progress, "last_write", 0.0)
+        if current != total and now - last_write < 0.5:
+            return
+        payload = json.dumps({
+            "current": int(current),
+            "total": int(total),
+            "fraction": float(fraction),
+            "updated": now,
+        })
+        tmp_path = progress_path + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as stream:
+                stream.write(payload)
+            os.replace(tmp_path, progress_path)
+            progress.last_write = now
+        except OSError:
+            pass
+
+    stats: Dict[str, Any] = {}
+    path = build_snapshot_cache(
+        snapshot=snapshot,
+        cache_mode=cache_mode,
+        dimension=dimension,
+        y_min=y_min,
+        y_max=y_max,
+        stop_on_bad_chunk_data=stop_on_bad_chunk_data,
+        log_cb=log_line,
+        progress_cb=progress,
+        cancel_event=cancel_flag,
+        stats_out=stats,
+        crop_bounds=crop_bounds,
+        output_path=output_path,
+        ephemeral=ephemeral,
+        world_root_override=world_root_override,
+        chunk_coords_override=chunk_coords_override,
+    )
+    return path, stats
+
+
+def _prepare_snapshot_cache_shards(
+    source_path: str,
+    display_name: str,
+    dimension: str,
+    crop_bounds: Optional[Tuple[int, int, int, int]],
+    requested_shards: int,
+    cancel_event: threading.Event,
+    log_cb: Callable[[str], None],
+) -> Dict[str, Any]:
+    import re
+
+    shard_root = tempfile.mkdtemp(prefix="tm4mc_shards_")
+    world0 = None
+    try:
+        _extract_root, candidates = _resolve_snapshot_world_roots(
+            source_path, shard_root, dimension, cancel_event
+        )
+        if not candidates:
+            raise RuntimeError("Could not find a world folder to shard.")
+        world_root = sorted(
+            candidates, key=_score_world_root_path, reverse=True
+        )[0]
+        if amulet is None or not hasattr(amulet, "load_level"):
+            raise RuntimeError("Amulet API unavailable. Cannot prepare cache shards.")
+
+        world0 = amulet.load_level(world_root)
+        dim_id = resolve_dimension_id(world0, dimension)
+        coords = world_all_chunk_coords(world0, dim_id)
+        is_bedrock = os.path.isdir(os.path.join(world_root, "db"))
+        if crop_bounds is not None:
+            x_min, x_max, z_min, z_max = (int(value) for value in crop_bounds)
+            cx_min, cx_max = min(x_min, x_max) // 16, max(x_min, x_max) // 16
+            cz_min, cz_max = min(z_min, z_max) // 16, max(z_min, z_max) // 16
+            coords = [
+                (cx, cz) for cx, cz in coords
+                if cx_min <= cx <= cx_max and cz_min <= cz <= cz_max
+            ]
+        if is_bedrock:
+            import struct
+
+            coords.sort(key=lambda t: struct.pack("<ii", int(t[0]), int(t[1])))
+        else:
+            coords.sort(key=lambda t: (t[0] >> 5, t[1] >> 5, t[1], t[0]))
+    except Exception:
+        shutil.rmtree(shard_root, ignore_errors=True)
+        raise
+    finally:
+        if world0 is not None:
+            try:
+                world0.close()
+            except Exception:
+                pass
+
+    requested_shards = max(1, min(8, int(requested_shards), max(1, len(coords))))
+    if len(coords) < 2000 or requested_shards < 2:
+        log_cb(f"[SHARD] {display_name}: K=1 mode=single")
+        return {
+            "tmpdir": shard_root,
+            "world_root": world_root,
+            "shards": [{"world_root": world_root, "coords": coords}],
+            "mode": "single",
+        }
+
+    def copy_world_metadata(shard_world: str, include_datapacks: bool) -> None:
+        os.makedirs(shard_world, exist_ok=True)
+        for filename in ("level.dat", "levelname.txt"):
+            source = os.path.join(world_root, filename)
+            if os.path.isfile(source):
+                shutil.copy2(source, os.path.join(shard_world, filename))
+        if include_datapacks:
+            source_datapacks = os.path.join(world_root, "datapacks")
+            if os.path.isdir(source_datapacks):
+                shutil.copytree(
+                    source_datapacks,
+                    os.path.join(shard_world, "datapacks"),
+                    dirs_exist_ok=True,
+                )
+
+    if not is_bedrock:
+        grouped: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+        for cx, cz in coords:
+            grouped.setdefault((cx >> 5, cz >> 5), []).append((cx, cz))
+        region_groups = sorted(grouped)
+        shard_count = min(requested_shards, len(region_groups))
+        buckets: List[List[Tuple[int, int]]] = [[] for _ in range(shard_count)]
+        for index, region in enumerate(region_groups):
+            buckets[index % shard_count].extend(grouped[region])
+
+        region_pattern = re.compile(r"^r\.(-?\d+)\.(-?\d+)\.mca$", re.IGNORECASE)
+        source_regions: List[Tuple[str, Tuple[int, int]]] = []
+        for root, _dirs, files in os.walk(world_root):
+            for filename in files:
+                match = region_pattern.match(filename)
+                if match:
+                    source_regions.append((
+                        os.path.join(root, filename),
+                        (int(match.group(1)), int(match.group(2))),
+                    ))
+        shard_plans = []
+        for shard_index, bucket in enumerate(buckets):
+            shard_world = os.path.join(shard_root, f"shard_{shard_index}")
+            copy_world_metadata(shard_world, include_datapacks=True)
+            needed_regions = {(cx >> 5, cz >> 5) for cx, cz in bucket}
+            for source, region in source_regions:
+                if region not in needed_regions:
+                    continue
+                relative = os.path.relpath(source, world_root)
+                destination = os.path.join(shard_world, relative)
+                os.makedirs(os.path.dirname(destination), exist_ok=True)
+                try:
+                    os.link(source, destination)
+                except OSError:
+                    shutil.copy2(source, destination)
+            shard_plans.append({"world_root": shard_world, "coords": bucket})
+        log_cb(f"[SHARD] {display_name}: K={len(shard_plans)} mode=hardlink")
+        return {"tmpdir": shard_root, "world_root": world_root, "shards": shard_plans, "mode": "hardlink"}
+
+    db_root = os.path.join(world_root, "db")
+    table_files = []
+    metadata_files = []
+    db_bytes = 0
+    for filename in os.listdir(db_root):
+        source = os.path.join(db_root, filename)
+        if not os.path.isfile(source) or filename.upper() == "LOCK":
+            continue
+        lower = filename.lower()
+        if lower.endswith((".ldb", ".sst")):
+            table_files.append(filename)
+            db_bytes += os.path.getsize(source)
+        elif filename.upper() == "CURRENT" or filename.upper().startswith("MANIFEST") or lower.endswith(".log"):
+            metadata_files.append(filename)
+
+    def bedrock_bucket_coords(shard_count: int) -> List[List[Tuple[int, int]]]:
+        base, remainder = divmod(len(coords), shard_count)
+        result = []
+        start = 0
+        for index in range(shard_count):
+            length = base + (1 if index < remainder else 0)
+            result.append(coords[start:start + length])
+            start += length
+        return result
+
+    def make_bedrock_shards(shard_count: int, copy_tables: bool):
+        plans = []
+        for shard_index, bucket in enumerate(bedrock_bucket_coords(shard_count)):
+            shard_world = os.path.join(shard_root, f"shard_{shard_index}")
+            copy_world_metadata(shard_world, include_datapacks=False)
+            shard_db = os.path.join(shard_world, "db")
+            os.makedirs(shard_db, exist_ok=True)
+            for filename in metadata_files:
+                shutil.copy2(
+                    os.path.join(db_root, filename),
+                    os.path.join(shard_db, filename),
+                )
+            if copy_tables:
+                shutil.copytree(
+                    db_root,
+                    shard_db,
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("LOCK", "lock"),
+                )
+            else:
+                for filename in table_files:
+                    source = os.path.join(db_root, filename)
+                    destination = os.path.join(shard_db, filename)
+                    try:
+                        os.link(source, destination)
+                    except OSError:
+                        shutil.copy2(source, destination)
+            plans.append({"world_root": shard_world, "coords": bucket})
+        return plans
+
+    shard_count = min(requested_shards, len(coords))
+    shard_plans = make_bedrock_shards(shard_count, copy_tables=False)
+    opened = []
+    simultaneous_open_succeeded = False
+    try:
+        for shard in shard_plans[:2]:
+            opened.append(amulet.load_level(shard["world_root"]))
+        simultaneous_open_succeeded = len(opened) == 2
+    except Exception:
+        simultaneous_open_succeeded = False
+    finally:
+        for level in opened:
+            try:
+                level.close()
+            except Exception:
+                pass
+
+    mode = "hardlink"
+    if not simultaneous_open_succeeded:
+        for index in range(shard_count):
+            shutil.rmtree(os.path.join(shard_root, f"shard_{index}"), ignore_errors=True)
+        free_bytes = shutil.disk_usage(shard_root).free
+        while shard_count >= 2 and free_bytes < 3 * shard_count * db_bytes:
+            shard_count -= 1
+        if shard_count < 2:
+            log_cb(f"[SHARD] {display_name}: K=1 mode=single")
+            return {
+                "tmpdir": shard_root,
+                "world_root": world_root,
+                "shards": [{"world_root": world_root, "coords": coords}],
+                "mode": "single",
+            }
+        try:
+            shard_plans = make_bedrock_shards(shard_count, copy_tables=True)
+            mode = "copy"
+        except Exception:
+            for index in range(shard_count):
+                shutil.rmtree(os.path.join(shard_root, f"shard_{index}"), ignore_errors=True)
+            log_cb(f"[SHARD] {display_name}: K=1 mode=single")
+            return {
+                "tmpdir": shard_root,
+                "world_root": world_root,
+                "shards": [{"world_root": world_root, "coords": coords}],
+                "mode": "single",
+            }
+
+    log_cb(f"[SHARD] {display_name}: K={len(shard_plans)} mode={mode}")
+    return {"tmpdir": shard_root, "world_root": world_root, "shards": shard_plans, "mode": mode}
+
+
+def _merge_shard_cache_files(
+    output_path: str,
+    shard_paths: List[str],
+    source_path: str,
+    cache_mode: str,
+    dimension: str,
+    y_min: int,
+    y_max: int,
+    chunk_coords: List[Tuple[int, int]],
+    crop_bounds: Optional[Tuple[int, int, int, int]],
+    ephemeral: bool,
+) -> Dict[str, int]:
+    if not shard_paths:
+        raise RuntimeError("Cannot merge an empty cache-shard set.")
+    if not chunk_coords:
+        raise RuntimeError("Cannot merge cache shards without chunk coordinates.")
+
+    signature = build_source_signature(source_path)
+    min_cx = min(cx for cx, _ in chunk_coords)
+    max_cx = max(cx for cx, _ in chunk_coords)
+    min_cz = min(cz for _, cz in chunk_coords)
+    max_cz = max(cz for _, cz in chunk_coords)
+    metadata = {
+        **signature,
+        "cache_mode": cache_mode,
+        "dimension": str(read_cache_header(shard_paths[0]).get("dimension", dimension)),
+        "y_min": int(y_min),
+        "y_max": int(y_max),
+        "min_cx": int(min_cx),
+        "max_cx": int(max_cx),
+        "min_cz": int(min_cz),
+        "max_cz": int(max_cz),
+        "ephemeral": bool(ephemeral),
+    }
+    if crop_bounds is not None:
+        metadata["crop_bounds"] = [int(value) for value in crop_bounds]
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    writer = CacheWriter(output_path, metadata)
+    written_coords: List[Tuple[int, int]] = []
+
+    for shard_path in shard_paths:
+        lookup = read_block_lookup(shard_path)
+        for cx, cz, surface_payload, deep_payload in iter_chunk_rows(shard_path):
+            arrays = decode_surface_payload(surface_payload)
+            remapped_top = np.zeros((16, 16), dtype=np.uint32)
+            remapped_dry = np.zeros((16, 16), dtype=np.uint32)
+            for source_ids, found, destination in (
+                (arrays["top_id"], arrays["top_found"], remapped_top),
+                (arrays["dry_id"], arrays["dry_found"], remapped_dry),
+            ):
+                for source_id in np.unique(source_ids[found.astype(bool)]):
+                    source_index = int(source_id)
+                    raw = lookup[source_index] if 0 <= source_index < len(lookup) else "minecraft:air"
+                    destination[(source_ids == source_index) & found.astype(bool)] = writer.ensure_block_id(raw)
+            remapped_surface = encode_surface_payload(
+                remapped_top,
+                arrays["top_y"],
+                arrays["top_found"],
+                remapped_dry,
+                arrays["dry_y"],
+                arrays["dry_found"],
+            )
+
+            remapped_deep = None
+            if deep_payload is not None:
+                deep = decode_deep_payload(deep_payload)
+                remapped_ids = np.asarray(
+                    [
+                        writer.ensure_block_id(
+                            lookup[int(source_id)]
+                            if 0 <= int(source_id) < len(lookup)
+                            else "minecraft:air"
+                        )
+                        for source_id in deep["seg_block_id"]
+                    ],
+                    dtype=np.uint32,
+                )
+                remapped_deep = encode_deep_payload(
+                    deep["offsets"],
+                    deep["seg_top"],
+                    deep["seg_bottom"],
+                    remapped_ids,
+                )
+            writer.write_chunk(cx, cz, remapped_surface, remapped_deep)
+            written_coords.append((int(cx), int(cz)))
+
+    actual_bounds = None
+    if written_coords:
+        actual_bounds = {
+            "min_cx": min(cx for cx, _ in written_coords),
+            "max_cx": max(cx for cx, _ in written_coords),
+            "min_cz": min(cz for _, cz in written_coords),
+            "max_cz": max(cz for _, cz in written_coords),
+        }
+        expected_bounds = {
+            "min_cx": min_cx,
+            "max_cx": max_cx,
+            "min_cz": min_cz,
+            "max_cz": max_cz,
+        }
+        if actual_bounds == expected_bounds:
+            actual_bounds = None
+    writer.finalize(extra_metadata=actual_bounds)
+    return {"total_chunks": len(chunk_coords), "chunks_written": len(written_coords)}
+
+
 def _project_deep_chunk_arrays(
     deep_payload: bytes,
     block_lookup: List[str],
@@ -5358,6 +5990,14 @@ def render_cached_world_map(
     empty_y = int(cached_y_min) if cache_mode == CACHE_MODE_ALL_BLOCKS else int(opt.y_min)
     hmap = np.full((h_px, w_px), empty_y, dtype=np.int16)
     block_lookup = read_block_lookup(cache_path)
+    extra_palette = opt.editor_palette if opt.use_editor_palette else None
+    lut_rgb = np.zeros((len(block_lookup), 3), dtype=np.uint8)
+    lut_unknown_key: List[Optional[str]] = [None] * len(block_lookup)
+    for palette_index, raw_block in enumerate(block_lookup):
+        rgb_value, normalized_id, known, reason = classify_block(raw_block, extra_palette)
+        lut_rgb[palette_index] = rgb_value
+        if _reason_needs_real_palette_entry(reason, known):
+            lut_unknown_key[palette_index] = normalized_id
     raw_id_counts: Counter = Counter()
     colored_cols = 0
     air_only_cols = 0
@@ -5396,43 +6036,56 @@ def render_cached_world_map(
         xs = iter_sample_positions(base_x, 16, min_x)
         zs = iter_sample_positions(base_z, 16, min_z)
 
-        for wx in xs:
-            if wx < min_x or wx > max_x:
-                continue
-            ix = (wx - min_x) // bpp
-            lx = wx - base_x
-            for wz in zs:
-                if wz < min_z or wz > max_z:
-                    continue
-                iz = (wz - min_z) // bpp
-                lz = wz - base_z
-                if int(found_arr[lz, lx]):
-                    block_id = int(id_arr[lz, lx])
-                    raw = block_lookup[block_id] if 0 <= block_id < len(block_lookup) else "minecraft:air"
-                    raw_id_counts[raw] += 1
-                    _ep = opt.editor_palette if opt.use_editor_palette else None
-                    rgb_px, norm_id, is_known, reason = classify_block(raw, _ep)
-                    if _reason_needs_real_palette_entry(reason, is_known):
-                        unknown_norm_counts[norm_id] += 1
-                    rgb[iz, ix, :] = rgb_px
-                    hmap[iz, ix] = int(y_arr[lz, lx])
-                    colored_cols += 1
-                elif not opt.skip_water and int(arrays["dry_found"][lz, lx]):
-                    # Defensive fallback: if surface detection did not mark a top
-                    # block but a dry block exists, use the dry block instead.
-                    block_id = int(arrays["dry_id"][lz, lx])
-                    raw = block_lookup[block_id] if 0 <= block_id < len(block_lookup) else "minecraft:air"
-                    _ep = opt.editor_palette if opt.use_editor_palette else None
-                    rgb_px, norm_id, is_known, reason = classify_block(raw, _ep)
-                    if _reason_needs_real_palette_entry(reason, is_known):
-                        unknown_norm_counts[norm_id] += 1
-                    rgb[iz, ix, :] = rgb_px
-                    hmap[iz, ix] = int(arrays["dry_y"][lz, lx])
-                    colored_cols += 1
-                else:
-                    rgb[iz, ix, :] = (0, 0, 0)
-                    hmap[iz, ix] = empty_y
-                    air_only_cols += 1
+        local_x = np.asarray([wx - base_x for wx in xs if min_x <= wx <= max_x], dtype=np.intp)
+        image_x = np.asarray([(wx - min_x) // bpp for wx in xs if min_x <= wx <= max_x], dtype=np.intp)
+        local_z = np.asarray([wz - base_z for wz in zs if min_z <= wz <= max_z], dtype=np.intp)
+        image_z = np.asarray([(wz - min_z) // bpp for wz in zs if min_z <= wz <= max_z], dtype=np.intp)
+        if not local_x.size or not local_z.size:
+            chunks_rendered += 1
+            continue
+
+        sample = np.ix_(local_z, local_x)
+        top_hits = found_arr[sample].astype(bool)
+        if not opt.skip_water:
+            dry_hits = arrays["dry_found"][sample].astype(bool)
+            use_dry_fallback = ~top_hits & dry_hits
+            has_color = top_hits | use_dry_fallback
+        else:
+            use_dry_fallback = np.zeros_like(top_hits)
+            has_color = top_hits
+
+        selected_ids = np.where(
+            top_hits,
+            id_arr[sample],
+            arrays["dry_id"][sample] if not opt.skip_water else id_arr[sample],
+        ).astype(np.int64, copy=False)
+        selected_y = np.where(
+            top_hits,
+            y_arr[sample],
+            arrays["dry_y"][sample] if not opt.skip_water else y_arr[sample],
+        )
+        valid_ids = (selected_ids >= 0) & (selected_ids < len(block_lookup))
+        lookup_ids = np.where(valid_ids, selected_ids, 0)
+        rgb_block = lut_rgb[lookup_ids]
+        target_idx = np.ix_(image_z, image_x)
+        rgb_target = rgb[target_idx]
+        rgb_target[has_color] = rgb_block[has_color]
+        rgb[target_idx] = rgb_target
+        h_target = hmap[target_idx]
+        h_target[has_color] = selected_y[has_color]
+        hmap[target_idx] = h_target
+        colored_cols += int(np.count_nonzero(has_color))
+        air_only_cols += int(has_color.size - np.count_nonzero(has_color))
+
+        if np.any(has_color):
+            chosen_ids = selected_ids[has_color]
+            ids, counts = np.unique(chosen_ids, return_counts=True)
+            for block_id, count in zip(ids, counts):
+                index = int(block_id)
+                raw = block_lookup[index] if 0 <= index < len(block_lookup) else "minecraft:air"
+                raw_id_counts[raw] += int(count)
+                if 0 <= index < len(lut_unknown_key) and lut_unknown_key[index]:
+                    unknown_norm_counts[lut_unknown_key[index]] += int(count)
 
         chunks_rendered += 1
         if progress_cb is not None:
@@ -5583,7 +6236,7 @@ def render_snapshot_input(
     if stage_cb is not None:
         stage_cb("raw.resolve_world_roots.start")
     with tempfile.TemporaryDirectory() as tmpdir:
-        _extract_root, candidates = _resolve_snapshot_world_roots(source_path, tmpdir)
+        _extract_root, candidates = _resolve_snapshot_world_roots(source_path, tmpdir, opt.dimension, cancel_event)
         if stage_cb is not None:
             stage_cb(f"raw.resolve_world_roots.done candidates={len(candidates)}")
         if not candidates:
@@ -6231,6 +6884,8 @@ def _frame_label_from_filename(snapshot: SnapshotInput) -> str:
     src = _snapshot_label_source_path(snapshot)
     if not src:
         return ""
+    if is_cache_file(src):
+        return snapshot_stem(src)
     base = os.path.basename(src.rstrip("/\\"))
     if not base:
         return ""
@@ -6314,13 +6969,21 @@ def _load_arial_font(font_px: int) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-def _overlay_frame_label(frame_path: str, text: str) -> bool:
+def _overlay_frame_label(
+    frame_path: str,
+    text: str,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> bool:
     label = str(text or "").strip()
     if not label:
         return False
 
+    previous_limit = Image.MAX_IMAGE_PIXELS
     try:
-        with Image.open(frame_path).convert("RGB") as img:
+        Image.MAX_IMAGE_PIXELS = None
+        with Image.open(frame_path) as source:
+            img = source.convert("RGB")
+        with img:
             draw = ImageDraw.Draw(img)
             base_font_px = max(10, int(round(float(img.height) * 0.09)))
             font_px = base_font_px
@@ -6355,8 +7018,12 @@ def _overlay_frame_label(frame_path: str, text: str) -> bool:
             )
             img.save(frame_path)
         return True
-    except Exception:
+    except Exception as exc:
+        if log_cb is not None:
+            log_cb(f"[LABEL] Could not overlay label on {frame_path}: {type(exc).__name__}: {exc}")
         return False
+    finally:
+        Image.MAX_IMAGE_PIXELS = previous_limit
 
 
 def build_gif(frame_paths: List[str], out_gif: str, seconds_per_frame: float, loop: int = 0):
@@ -6439,30 +7106,14 @@ def _compute_auto_strategy(has_psutil: bool, log_cb: Optional[Callable[[str], No
     # Baseline heuristic tuned for this workload:
     # prefer more frame-level processes and fewer in-frame threads.
     base_workers = 1
-    if logical <= 4:
-        base_max_concurrency = max(1, min(2, logical - 1 if logical > 1 else 1))
-    elif logical <= 8:
-        base_max_concurrency = max(2, min(4, logical - 1))
-    elif logical <= 16:
-        base_max_concurrency = max(3, min(6, logical - 2))
-    else:
-        base_max_concurrency = max(4, min(8, logical - 2))
-
-    # Keep memory pressure modest on low-RAM systems.
-    if mem_gb and mem_gb <= 8:
-        base_max_concurrency = max(1, min(base_max_concurrency, 3))
-    elif mem_gb and mem_gb <= 12:
-        base_max_concurrency = max(1, min(base_max_concurrency, 4))
+    base_max_concurrency = _compute_optimal_worker_count(has_psutil)
 
     base_initial_concurrency = base_max_concurrency
 
     best = profile.get("best", {}) if isinstance(profile.get("best", {}), dict) else {}
     if best:
         bw = int(best.get("frame_workers", base_workers))
-        bc = int(best.get("frame_concurrency", base_initial_concurrency))
-        bm = int(best.get("max_concurrency", base_max_concurrency))
         base_workers = max(1, min(4, bw))
-        base_max_concurrency = max(base_max_concurrency, max(1, min(8, bm)))
         base_initial_concurrency = base_max_concurrency
 
     strategy = {
@@ -6473,9 +7124,6 @@ def _compute_auto_strategy(has_psutil: bool, log_cb: Optional[Callable[[str], No
         "frame_workers": base_workers,
         "initial_concurrency": base_initial_concurrency,
         "max_concurrency": base_max_concurrency,
-        "min_concurrency": 1,
-        "target_cpu_low": 68,
-        "target_cpu_high": 90,
         "fast_scan": False,
         "aggressive_mode": True,
     }
@@ -6487,6 +7135,23 @@ def _compute_auto_strategy(has_psutil: bool, log_cb: Optional[Callable[[str], No
             f"concurrency={strategy['initial_concurrency']}..{strategy['max_concurrency']}"
         )
     return strategy
+
+
+def _compute_optimal_worker_count(has_psutil: bool) -> int:
+    logical = max(1, int(os.cpu_count() or 1))
+    if logical >= 4:
+        cpu_target = max(1, min(logical - 2, int(round(logical * 0.85))))
+    else:
+        cpu_target = max(1, logical - 1)
+    if has_psutil:
+        try:
+            import psutil
+            available_gb = float(psutil.virtual_memory().available) / (1024.0 ** 3)
+            ram_limit = max(2, int(available_gb // 1.5))
+            cpu_target = min(cpu_target, ram_limit)
+        except Exception:
+            pass
+    return max(1, cpu_target)
 
 
 def _record_auto_tuner_result(machine_key: str, strategy: Dict[str, Any], rendered: int, elapsed_s: float, failed: int) -> None:
@@ -6719,21 +7384,37 @@ def worker_run(snapshots: List[SnapshotInput],
             log("-" * 60)
 
         requested_cache_mode = str(output_cache_mode or "").strip().lower()
-        if requested_cache_mode not in (CACHE_MODE_SURFACE, CACHE_MODE_ALL_BLOCKS):
+        if requested_cache_mode not in (CACHE_MODE_SURFACE, CACHE_MODE_ALL_BLOCKS, CACHE_MODE_NONE):
             requested_cache_mode = CACHE_MODE_SURFACE
-        opt.cache_only = True
+        opt.cache_only = requested_cache_mode != CACHE_MODE_NONE
         crop_bounds = None
         if opt.limit_enabled:
             crop_bounds = (opt.x_min, opt.x_max, opt.z_min, opt.z_max)
-        resolution_limited = "original" not in str(opt.target_preset).strip().lower()
-        partial_cache_required = crop_bounds is not None or resolution_limited
+        partial_cache_required = crop_bounds is not None
+        persistent_cache_allowed = (
+            requested_cache_mode != CACHE_MODE_NONE
+            and crop_bounds is None
+            and "original" in str(getattr(opt, "target_preset", "")).lower()
+        )
+        cache_build_mode = (
+            requested_cache_mode if persistent_cache_allowed else CACHE_MODE_SURFACE
+        )
+        cache_preparation_required = (
+            requested_cache_mode != CACHE_MODE_NONE or not persistent_cache_allowed
+        )
+        prepared_snapshots: List[Optional[SnapshotInput]] = list(snapshots)
+        pending_cache_queue: deque = deque()
+        cache_futures: Dict[Any, Dict[str, Any]] = {}
+        cache_executor = None
+        cache_cancel_path = os.path.join(run_dir, "cache_build_cancel.flag")
 
-        if requested_cache_mode != CACHE_MODE_NONE:
+        if cache_preparation_required:
             log(
-                f"[CACHE OUTPUT] Prebuilding '{requested_cache_mode}' sidecar caches before render "
-                "when missing or mismatched for this run's settings."
+                f"[CACHE OUTPUT] Preparing '{cache_build_mode}' caches before render "
+                f"when missing or mismatched for this run's settings"
+                f"{' (temporary only)' if not persistent_cache_allowed else ''}."
             )
-            prepared_snapshots: List[Optional[SnapshotInput]] = [None] * len(snapshots)
+            prepared_snapshots = [None] * len(snapshots)
             total_prep = len(snapshots)
             cache_progress_started = time.time()
             cache_progress_last: Dict[int, Tuple[int, float]] = {}
@@ -6807,7 +7488,7 @@ def worker_run(snapshots: List[SnapshotInput],
                         "progress_update",
                         {
                             "completed": len(cache_finished),
-                            "in_progress": len(cache_active),
+                            "in_progress": min(len(cache_active), cache_worker_count),
                             "total": max(1, total_prep),
                             "eta_str": (
                                 f"Building cache {prep_index}/{total_prep}: "
@@ -6859,36 +7540,23 @@ def worker_run(snapshots: List[SnapshotInput],
                     continue
                 if not _can_build:
                     continue
-                _cp = sidecar_cache_path(_raw, opt.dimension, requested_cache_mode)
-                _ok, _ = _cache_mismatch_reason(_cp, _raw, requested_cache_mode, opt.dimension, opt.y_min, opt.y_max)
-                if not _ok:
+                if not persistent_cache_allowed:
                     _needs_build_count += 1
+                else:
+                    _cp = sidecar_cache_path(_raw, opt.dimension, cache_build_mode)
+                    _ok, _ = _cache_mismatch_reason(
+                        _cp, _raw, cache_build_mode, opt.dimension, opt.y_min, opt.y_max
+                    )
+                    if not _ok:
+                        _needs_build_count += 1
             total_needs_build = max(1, _needs_build_count)
             completed_builds = [0]
-            cache_executor = ThreadPoolExecutor(max_workers=min(8, total_needs_build))
-            cache_futures: Dict[int, Tuple[Any, SnapshotInput, str, str]] = {}
-
-            def _build_cache_job(
-                prep_i: int,
-                snap_for_build: SnapshotInput,
-                built_cache_path: str,
-                display_name: str,
-            ) -> str:
-                return build_snapshot_cache(
-                    snapshot=snap_for_build,
-                    cache_mode=requested_cache_mode,
-                    dimension=opt.dimension,
-                    y_min=opt.y_min,
-                    y_max=opt.y_max,
-                    stop_on_bad_chunk_data=bool(getattr(opt, "stop_on_bad_chunk_data", False)),
-                    log_cb=lambda m: log(f"[CACHE OUTPUT] {m}"),
-                    progress_cb=_cache_progress_callback(prep_i, display_name),
-                    cancel_event=cancel_event,
-                    crop_bounds=crop_bounds,
-                    target_preset=opt.target_preset,
-                    output_path=built_cache_path,
-                    ephemeral=partial_cache_required,
-                )
+            try:
+                import psutil as _cache_psutil
+                has_cache_psutil = True
+            except Exception:
+                has_cache_psutil = False
+            cache_worker_count = _compute_optimal_worker_count(has_cache_psutil)
 
             for prep_i, snap in enumerate(snapshots, start=1):
                 if cancel_event.is_set():
@@ -6917,15 +7585,48 @@ def worker_run(snapshots: List[SnapshotInput],
                     prepared_snapshots[prep_i - 1] = snap
                     continue
 
-                target_cache_path = sidecar_cache_path(raw_src, opt.dimension, requested_cache_mode)
-                is_match, reason = _cache_mismatch_reason(
-                    target_cache_path,
-                    raw_src,
-                    requested_cache_mode,
-                    opt.dimension,
-                    opt.y_min,
-                    opt.y_max,
-                )
+                if not persistent_cache_allowed:
+                    existing_cache_path = next(
+                        (
+                            sidecar_cache_path(raw_src, opt.dimension, existing_mode)
+                            for existing_mode in (CACHE_MODE_SURFACE, CACHE_MODE_ALL_BLOCKS)
+                            if _cache_is_usable_for_render(
+                                sidecar_cache_path(raw_src, opt.dimension, existing_mode),
+                                raw_src,
+                            )
+                        ),
+                        None,
+                    )
+                    if existing_cache_path is not None:
+                        with cache_progress_lock:
+                            cache_completed[prep_i] = cache_totals.get(prep_i, 0)
+                            cache_finished.add(prep_i)
+                        log(
+                            f"[CACHE OUTPUT] {prep_i:02d}/{total_prep:02d} using existing cache: "
+                            f"{os.path.basename(existing_cache_path)}"
+                        )
+                        prepared_snapshots[prep_i - 1] = SnapshotInput(
+                            kind="cache",
+                            path=existing_cache_path,
+                            display_name=snap.display_name,
+                            sort_name=snap.sort_name,
+                            raw_path=raw_src,
+                            cache_path=existing_cache_path,
+                            warning=snap.warning,
+                        )
+                        continue
+
+                target_cache_path = sidecar_cache_path(raw_src, opt.dimension, cache_build_mode)
+                is_match, reason = (False, "temporary cache required")
+                if persistent_cache_allowed:
+                    is_match, reason = _cache_mismatch_reason(
+                        target_cache_path,
+                        raw_src,
+                        cache_build_mode,
+                        opt.dimension,
+                        opt.y_min,
+                        opt.y_max,
+                    )
 
                 if is_match:
                     try:
@@ -6962,65 +7663,111 @@ def worker_run(snapshots: List[SnapshotInput],
                     raw_path=raw_src,
                 )
                 built_cache_path = target_cache_path
-                if partial_cache_required:
+                if not persistent_cache_allowed:
                     ephemeral_dir = os.path.join(run_dir, "ephemeral_caches")
                     built_cache_path = os.path.join(
                         ephemeral_dir,
-                        f"{safe_filename(snap.display_name)}_{opt.dimension.replace(':', '_')}_{requested_cache_mode}.wmtt4mc",
+                        f"{prep_i:04d}_{safe_filename(snap.display_name)}_{opt.dimension.replace(':', '_')}_{cache_build_mode}.wmtt4mc",
                     )
                     ephemeral_cache_paths.append(built_cache_path)
-                cache_futures[prep_i] = (
-                    cache_executor.submit(_build_cache_job, prep_i, snap_for_build, built_cache_path, snap.display_name),
-                    snap,
-                    raw_src,
-                    built_cache_path,
-                )
-                with cache_progress_lock:
-                    cache_active.add(prep_i)
+                progress_path = os.path.join(run_dir, f"cache_progress_{prep_i:03d}.json")
+                worker_log_path = os.path.join(run_dir, f"cache_worker_{prep_i:03d}.log")
+                pending_cache_queue.append({
+                    "snapshot": snap,
+                    "snapshot_for_build": snap_for_build,
+                    "raw_src": raw_src,
+                    "cache_path": built_cache_path,
+                    "progress_path": progress_path,
+                    "log_path": worker_log_path,
+                    "log_offset": 0,
+                    "last_progress": None,
+                    "prep_index": prep_i,
+                    "shard_plan": None,
+                    "shard_futures": {},
+                    "cache_mode": cache_build_mode,
+                    "dimension": opt.dimension,
+                    "y_min": opt.y_min,
+                    "y_max": opt.y_max,
+                    "ephemeral": not persistent_cache_allowed,
+                    "stop_on_bad_chunk_data": bool(getattr(opt, "stop_on_bad_chunk_data", False)),
+                })
 
-            for prep_i, (future, snap, raw_src, built_cache_path) in cache_futures.items():
-                try:
-                    built_cache_path = future.result()
-                    completed_builds[0] += 1
-                    with cache_progress_lock:
-                        cache_active.discard(prep_i)
-                        cache_finished.add(prep_i)
-                    prepared_snapshots[prep_i - 1] = SnapshotInput(
-                        kind="cache",
-                        path=built_cache_path,
-                        display_name=snap.display_name,
-                        sort_name=snap.sort_name,
-                        raw_path=raw_src,
-                        cache_path=built_cache_path,
-                        warning=snap.warning,
-                    )
-                    log(f"[CACHE OUTPUT] Built cache for {snap.display_name}: {os.path.basename(built_cache_path)}")
-                except CancelledError:
+            while cache_futures:
+                if cancel_event.is_set():
+                    Path(cache_cancel_path).touch()
                     cache_executor.shutdown(wait=False, cancel_futures=True)
+                    _force_stop_registered_pools(log_cb=log)
                     log("[CACHE OUTPUT] Cache preparation cancelled by user.")
                     break
-                except Exception as exc:
-                    cache_executor.shutdown(wait=False, cancel_futures=True)
-                    with cache_progress_lock:
-                        cache_active.discard(prep_i)
-                    log(
-                        f"[CACHE OUTPUT] Cache build failed for {snap.display_name}: "
-                        f"{type(exc).__name__}: {exc}. Timelapse cannot continue without a cache."
-                    )
-                    raise RuntimeError(
-                        f"Could not build cache for {snap.display_name}; raw rendering is disabled for timelapses."
-                    ) from exc
-            cache_executor.shutdown(wait=True, cancel_futures=False)
 
-            snapshots = [snapshot for snapshot in prepared_snapshots if snapshot is not None]
-            if not cancel_event.is_set() and any(not is_cache_file(s.path) for s in snapshots):
-                raise RuntimeError(
-                    "Timelapse cache preparation completed with an uncached snapshot; "
-                    "raw rendering is disabled."
+                any_pending = False
+                for prep_i, info in list(cache_futures.items()):
+                    snap = info["snapshot"]
+                    progress_path = info["progress_path"]
+                    try:
+                        with open(progress_path, "r", encoding="utf-8") as progress_file:
+                            progress_payload = json.load(progress_file)
+                        marker = (progress_payload.get("current"), progress_payload.get("total"))
+                        if marker != info["last_progress"]:
+                            info["last_progress"] = marker
+                            _cache_progress_callback(prep_i, snap.display_name)(
+                                int(marker[0]), int(marker[1]), float(progress_payload.get("fraction", 0.0))
+                            )
+                    except (OSError, ValueError, json.JSONDecodeError, TypeError):
+                        pass
+                    try:
+                        with open(info["log_path"], "r", encoding="utf-8") as worker_log:
+                            worker_log.seek(info["log_offset"])
+                            new_lines = worker_log.read()
+                            info["log_offset"] = worker_log.tell()
+                        for line in new_lines.splitlines():
+                            log(f"[CACHE OUTPUT] {line}")
+                    except OSError:
+                        pass
+
+                    future = info["future"]
+                    if not future.done():
+                        any_pending = True
+                        continue
+                    try:
+                        built_cache_path, cache_stats = future.result()
+                        completed_builds[0] += 1
+                        with cache_progress_lock:
+                            cache_active.discard(prep_i)
+                            cache_finished.add(prep_i)
+                            cache_completed[prep_i] = cache_totals.get(prep_i, 0)
+                        prepared_snapshots[prep_i - 1] = SnapshotInput(
+                            kind="cache",
+                            path=built_cache_path,
+                            display_name=snap.display_name,
+                            sort_name=snap.sort_name,
+                            raw_path=info["raw_src"],
+                            cache_path=built_cache_path,
+                            warning=snap.warning,
+                        )
+                        log(f"[CACHE OUTPUT] Built cache for {snap.display_name}: {os.path.basename(built_cache_path)}")
+                    except Exception as exc:
+                        Path(cache_cancel_path).touch()
+                        cache_executor.shutdown(wait=False, cancel_futures=True)
+                        _force_stop_registered_pools(log_cb=log)
+                        _unregister_process_pool(cache_executor)
+                        log(
+                            f"[CACHE OUTPUT] Cache build failed for {snap.display_name}: "
+                            f"{type(exc).__name__}: {exc}. Timelapse cannot continue without a cache."
+                        )
+                        raise RuntimeError(
+                            f"Could not build cache for {snap.display_name}; raw rendering is disabled for timelapses."
+                        ) from exc
+                    finally:
+                        cache_futures.pop(prep_i, None)
+                if any_pending:
+                    time.sleep(0.25)
+            if cache_executor is not None:
+                _unregister_process_pool(cache_executor)
+                cache_executor.shutdown(
+                    wait=not cancel_event.is_set(),
+                    cancel_futures=cancel_event.is_set(),
                 )
-            status("Rendering frames…", "")
-            progress(0.0)
-            log("-" * 60)
 
         # Cache preflight diagnostics: show what each snapshot will likely read from.
         try:
@@ -7159,6 +7906,26 @@ def worker_run(snapshots: List[SnapshotInput],
             else:
                 png_name = f"{key}.png"
             frame_png_by_path[snap.path] = os.path.join(frames_dir, png_name)
+        ready_render_queue: deque = deque()
+        for zip_i, original_snapshot in enumerate(snapshots, start=1):
+            prepared = prepared_snapshots[zip_i - 1]
+            if prepared is None:
+                continue
+            frame_no = frame_no_by_path.get(original_snapshot.path, zip_i)
+            frame_png = frame_png_by_path.get(
+                original_snapshot.path,
+                os.path.join(frames_dir, f"frame_{zip_i:04d}.png"),
+            )
+            frame_no_by_path[prepared.path] = frame_no
+            frame_png_by_path[prepared.path] = frame_png
+            ready_render_queue.append((prepared, zip_i))
+        for cache_job in pending_cache_queue:
+            original_snapshot = cache_job["snapshot"]
+            cache_job["frame_no"] = frame_no_by_path.get(original_snapshot.path, cache_job["prep_index"])
+            cache_job["frame_png"] = frame_png_by_path.get(
+                original_snapshot.path,
+                os.path.join(frames_dir, f"frame_{cache_job['prep_index']:04d}.png"),
+            )
         job_start = time.time()
         
         # --- Chunk-based Progress & ETA Tracking Setup ---
@@ -7253,73 +8020,142 @@ def worker_run(snapshots: List[SnapshotInput],
         render_chunk_state: Dict[str, List[float]] = {}
         render_chunk_last_seen: Dict[str, Tuple[int, float]] = {}
         completed_chunks_rendered_only = 0.0
+        snapshot_chunk_estimates = _recalculate_snapshot_chunk_estimates()
+        current_estimates = snapshot_chunk_estimates
         last_eta_calc_time = 0.0
         last_eta_val = None
 
         def _send_progress_eta_update(active, queued, completed_frames):
             nonlocal last_eta_calc_time, last_eta_val, completed_chunks_rendered_only
+            nonlocal current_estimates, snapshot_chunk_estimates
             now = time.time()
             current_estimates = _recalculate_snapshot_chunk_estimates()
+            snapshot_chunk_estimates.update(current_estimates)
             for snap in snapshots:
                 render_chunk_state.setdefault(snap.path, [0.0, float(current_estimates.get(snap.path, 5000)), 0.0])
 
             with frame_lock:
                 active_items = list(in_flight_frames.values())
-            for snap, zip_i, _start, _src, _stage in active_items:
+            active_progresses: List[float] = []
+            for snap, zip_i, _start, src, _stage in active_items:
                 progress_path = os.path.join(run_dir, f"frame_progress_{zip_i:03d}.txt")
                 try:
                     with open(progress_path, "r", encoding="utf-8") as pf:
                         done_text, total_text = pf.read().strip().split("\t")[:2]
                     current = int(done_text)
                     total = max(1, int(total_text))
+                    previous, _previous_total = frame_progress_values.get(zip_i, (0, total))
+                    delta = max(0, current - previous)
+                    if delta:
+                        weight = 0.03 if src == "cache" and cache_job_count > 0 else 1.0
+                        progress_events.append((now, delta * weight))
+                    frame_progress_values[zip_i] = (current, total)
                     key = snap.path
-                    previous_done, previous_time = render_chunk_last_seen.get(key, (0, now))
-                    delta = max(0, current - previous_done)
-                    if delta > 0 and now > previous_time:
-                        chunk_time_history.extend([(now - previous_time) / delta] * delta)
-                    render_chunk_last_seen[key] = (current, now)
                     render_chunk_state[key] = [float(current), float(total), now]
+                    active_progresses.append(min(1.0, current / total))
                 except (OSError, ValueError):
                     pass
 
-            total_chunks_project = sum(int(state[1]) for state in render_chunk_state.values())
-            completed_chunks = sum(min(state[0], state[1]) for state in render_chunk_state.values())
-            remaining_chunks = max(0.0, float(total_chunks_project) - completed_chunks)
-            average_chunk_seconds = (
-                sum(chunk_time_history) / len(chunk_time_history)
-                if chunk_time_history else 0.0
+            for info in cache_futures.values():
+                marker = info.get("last_progress")
+                if marker and marker[1] > 0:
+                    active_progresses.append(min(1.0, marker[0] / marker[1]))
+
+            while progress_events and progress_events[0][0] < now - 30.0:
+                progress_events.popleft()
+            window_units = sum(units for _timestamp, units in progress_events)
+            window_span = now - progress_events[0][0] if progress_events else 0.0
+
+            discovered_chunk_totals = dict(snapshot_known_chunks)
+            for zip_i, (_current, total) in frame_progress_values.items():
+                if total > 0 and 1 <= zip_i <= len(snapshots):
+                    discovered_chunk_totals.setdefault(snapshots[zip_i - 1].path, total)
+            known_totals = [total for total in discovered_chunk_totals.values() if total > 0]
+            mean_known_chunks = (
+                int(sum(known_totals) / len(known_totals))
+                if known_totals else None
             )
-            enough_history = len(chunk_time_history) >= 75
 
-            if enough_history and average_chunk_seconds > 0 and completed_frames < total_zips:
-                eta_seconds = remaining_chunks * average_chunk_seconds
-                eta_str = format_eta_seconds(eta_seconds)
-            elif completed_frames < total_zips:
-                eta_str = "ETA: Calculating"
-                eta_seconds = None
-            elif completed_frames >= total_zips:
-                eta_str = "Building animation from frames..."
-                eta_seconds = None
+            remaining_units = 0.0
+            for zip_i, snap in enumerate(snapshots, start=1):
+                if zip_i in frame_done_zips:
+                    continue
+                prepared = prepared_snapshots[zip_i - 1]
+                current, total = frame_progress_values.get(zip_i, (0, 0))
+                if total > 0:
+                    chunks = total
+                elif snap.path in snapshot_known_chunks:
+                    chunks = snapshot_known_chunks[snap.path]
+                elif mean_known_chunks is not None:
+                    chunks = mean_known_chunks
+                else:
+                    raw_src = snap.raw_path or snap.path
+                    if str(raw_src).lower().endswith(".zip"):
+                        try:
+                            chunks = max(5000, int(os.path.getsize(raw_src) / 6500))
+                        except OSError:
+                            chunks = 5000
+                    else:
+                        chunks = int(current_estimates.get(snap.path, 5000))
+                chunks = max(1, chunks)
+                current = max(0, current)
+                frame_weight = (
+                    0.03
+                    if cache_job_count > 0
+                    and (prepared is None or is_cache_file(prepared.path))
+                    else 1.0
+                )
+                remaining_units += max(0, chunks - current) * frame_weight
 
-            active_chunk_progress = 0.0
-            if active > 0:
-                active_progresses = [
-                    min(0.99, state[0] / max(1.0, state[1]))
-                    for state in render_chunk_state.values()
-                    if state[0] < state[1]
-                ]
-                if active_progresses:
-                    active_chunk_progress = sum(active_progresses) / len(active_progresses)
+            for job in pending_cache_queue:
+                remaining_units += max(1, int(cache_totals.get(job["prep_index"], 5000)))
+            for job, shard_index in pending_shard_tasks:
+                plan = job.get("shard_plan")
+                if plan and shard_index is not None:
+                    remaining_units += len(plan["shards"][shard_index]["coords"])
+            for future, info in cache_futures.items():
+                marker = info.get("last_progress")
+                if marker:
+                    remaining_units += max(0, int(marker[1]) - int(marker[0]))
+                else:
+                    job = info["job"]
+                    plan = job.get("shard_plan")
+                    shard_index = info.get("shard_index")
+                    if plan and shard_index is not None:
+                        remaining_units += len(plan["shards"][shard_index]["coords"])
+                    else:
+                        remaining_units += max(1, int(cache_totals.get(job["prep_index"], 5000)))
+
+            eta_seconds = None
+            if window_span >= 10.0 and window_units >= 200:
+                rate = window_units / window_span
+                if rate > 0:
+                    eta_seconds = remaining_units / rate
+            eta_str = (
+                format_eta_seconds(eta_seconds)
+                if eta_seconds is not None
+                else ("Building animation from frames..." if completed_frames >= total_zips else "ETA: Calculating")
+            )
+            active_chunk_progress = (
+                sum(active_progresses) / len(active_progresses)
+                if active_progresses else 0.0
+            )
 
             msgq.put((
                 "progress_update",
                 {
                     "completed": completed_frames,
-                    "in_progress": active,
+                    "in_progress": min(max_concurrency, active + len(cache_futures)),
                     "total": total_zips,
                     "eta_str": eta_str,
                     "eta_seconds": eta_seconds,
                     "active_chunk_progress": active_chunk_progress,
+                    "phase": "pipeline",
+                    "caches_ready": caches_ready_count,
+                    "status_text": (
+                        f"Completed frames: {completed_frames}/{total_zips} "
+                        f"(Caches ready: {caches_ready_count}/{total_zips})"
+                    ),
                 }
             ))
 
@@ -7342,35 +8178,36 @@ def worker_run(snapshots: List[SnapshotInput],
 
         cpu_count = int(strategy["logical_cores"])
         current_concurrency = int(strategy["initial_concurrency"])
-        min_concurrency = int(strategy["min_concurrency"])
         max_concurrency = int(strategy["max_concurrency"])
-        target_cpu_low = int(strategy["target_cpu_low"])
-        target_cpu_high = int(strategy["target_cpu_high"])
 
         log(
             f"Auto performance: frame_workers={opt.workers}, "
-            f"concurrent_frames={current_concurrency}..{max_concurrency}, "
-            f"target_cpu={target_cpu_low}-{target_cpu_high}%"
+            f"steady_concurrent_frames={current_concurrency} (hardware target, max={max_concurrency})"
         )
-        log(f"CPU cores: {cpu_count}, initial concurrent frames: {current_concurrency} (max: {max_concurrency})")
+        log(f"CPU cores: {cpu_count}, steady frame worker count: {current_concurrency}")
 
-        # Source-aware frame worker sizing: raw scans need more intra-frame workers
-        # than cache-backed snapshots.
-        raw_frame_workers = max(2, min(8, max(1, cpu_count // 2)))
+        raw_frame_workers = max(1, cpu_count // max(1, current_concurrency))
         log(f"Source-aware workers: cache={max(1, int(opt.workers))}, raw={raw_frame_workers}")
 
         # Shared state for concurrent rendering
         frame_lock = threading.Lock()
         # in_flight_frames: future -> (snapshot, zip_i, start_time, source_label, stage_path)
         in_flight_frames: Dict[object, Tuple[Any, int, float, str, str]] = {}
-        pending_zips_queue: deque = deque([(snapshot, i+1) for i, snapshot in enumerate(snapshots)])
+        pending_zips_queue: deque = deque(ready_render_queue)
+        pending_shard_tasks: deque = deque()
+        cache_futures.clear()
+        cache_jobs_active: Dict[int, Dict[str, Any]] = {}
+        shard_tmpdirs: List[str] = []
+        cache_job_count = len(pending_cache_queue)
+        caches_ready_count = sum(1 for snapshot, _zip_i in ready_render_queue if is_cache_file(snapshot.path))
+        cache_done_jobs = 0
+        frame_done_zips: set = set()
+        frame_progress_values: Dict[int, Tuple[int, int]] = {}
+        cache_progress_values: Dict[Tuple[int, Optional[int]], Tuple[int, int]] = {}
+        progress_events: deque = deque()
+        stop_cache_starts = False
         source_hint_cache: Dict[str, str] = {}
         
-        last_cpu_check = time.time()
-        cpu_check_interval = 2.0
-        cpu_samples: deque = deque(maxlen=6)
-        last_concurrency_change = 0.0
-        concurrency_cooldown = 4.0
         stuck_frame_check_interval = 15.0  # seconds
         last_stuck_check = time.time()
         STUCK_FRAME_THRESHOLD = 2 * 60 * 60  # 2 hours in seconds
@@ -7380,9 +8217,18 @@ def worker_run(snapshots: List[SnapshotInput],
         force_early_shutdown = False
         stalled_retry_items: List[Tuple[SnapshotInput, int, str]] = []
         queued_retry_items: List[Tuple[SnapshotInput, int, str]] = []
+        memory_retry_queue: List[Tuple[SnapshotInput, int, str]] = []
+
+        def _is_memory_render_failure(reason: str) -> bool:
+            reason_lower = str(reason).lower()
+            return "memoryerror" in reason_lower or "unable to allocate" in reason_lower
+
         raw_zip_times: List[float] = []
 
-        frame_executor = ProcessPoolExecutor(max_workers=max_concurrency)
+        frame_executor = ProcessPoolExecutor(
+            max_workers=max_concurrency,
+            mp_context=multiprocessing.get_context("spawn"),
+        )
         _register_process_pool(frame_executor)
         try:
             def _stage_file_path(zip_i: int, display_name: str) -> str:
@@ -7470,6 +8316,10 @@ def worker_run(snapshots: List[SnapshotInput],
                 name = snapshot.display_name
                 frame_no = frame_no_by_path.get(snapshot.path, zip_i)
                 frame_png = frame_png_by_path.get(snapshot.path, os.path.join(frames_dir, f"frame_{zip_i:04d}.png"))
+                render_chunk_state.setdefault(
+                    snapshot.path,
+                    [0.0, float(current_estimates.get(snapshot.path, 5000)), 0.0],
+                )
                 debug_snapshot_path = os.path.join(run_dir, f"debug_block_ids_{zip_i:03d}_{safe_filename(name)}.txt")
                 stage_path = _stage_file_path(zip_i, name)
                 src_label = _source_label(snapshot)
@@ -7511,48 +8361,117 @@ def worker_run(snapshots: List[SnapshotInput],
             def _can_submit_snapshot(snapshot: SnapshotInput) -> bool:
                 return True
 
-            def _try_submit_more() -> None:
-                """Submit work until the adaptive frame-concurrency target is full."""
-                if not pending_zips_queue:
-                    return
-                attempts = len(pending_zips_queue)
-                while attempts > 0:
-                    active, _raw_active = _inflight_counts()
-                    if active >= current_concurrency:
-                        break
-                    snapshot, zip_i = pending_zips_queue.popleft()
-                    if _can_submit_snapshot(snapshot):
-                        submitted_futures.append(submit_frame(snapshot, zip_i))
-                        log(
-                            f"[POOL DISPATCH] frame={zip_i:03d} dispatched "
-                            f"active={_inflight_counts()[0]} target={current_concurrency}"
-                        )
-                    else:
-                        pending_zips_queue.append((snapshot, zip_i))
-                    attempts -= 1
+            def _submit_cache_task(job: Dict[str, Any], shard_index: Optional[int] = None) -> None:
+                plan = job.get("shard_plan")
+                shard = plan["shards"][shard_index] if plan and shard_index is not None else None
+                is_parallel_shard = bool(plan and len(plan["shards"]) > 1)
+                output_path = (
+                    os.path.join(plan["tmpdir"], f"shard_cache_{int(shard_index):02d}.wmtt4mc")
+                    if is_parallel_shard else job["cache_path"]
+                )
+                suffix = f"_shard_{int(shard_index):02d}" if shard_index is not None else ""
+                progress_path = os.path.join(
+                    run_dir, f"cache_progress_{job['prep_index']:03d}{suffix}.json"
+                )
+                log_path = os.path.join(
+                    run_dir, f"cache_worker_{job['prep_index']:03d}{suffix}.log"
+                )
+                future = frame_executor.submit(
+                    _build_snapshot_cache_process,
+                    job["snapshot_for_build"],
+                    job["cache_mode"],
+                    job["dimension"],
+                    job["y_min"],
+                    job["y_max"],
+                    job["stop_on_bad_chunk_data"],
+                    output_path,
+                    crop_bounds,
+                    job["ephemeral"],
+                    progress_path,
+                    cache_cancel_path,
+                    log_path,
+                    shard["world_root"] if shard else None,
+                    shard["coords"] if shard else None,
+                )
+                info = {
+                    "job": job,
+                    "shard_index": shard_index,
+                    "output_path": output_path,
+                    "progress_path": progress_path,
+                    "log_path": log_path,
+                    "log_offset": 0,
+                    "last_progress": None,
+                }
+                cache_futures[future] = info
+                job.setdefault("active_tasks", set()).add(shard_index)
+                job["progress_paths"] = job.get("progress_paths", {})
+                job["progress_paths"][shard_index] = progress_path
+                cache_jobs_active[job["prep_index"]] = job
 
-            def trim_to_target_concurrency() -> None:
-                # Cancel not-yet-running futures beyond current target and re-queue them.
-                with frame_lock:
-                    futures_snapshot = list(in_flight_frames.items())
-                active_count = sum(1 for fut, _ in futures_snapshot if not fut.done())
-                to_trim = max(0, active_count - current_concurrency)
-                if to_trim <= 0:
+            def _prepare_cache_job(job: Dict[str, Any]) -> None:
+                shards_per_job = max(
+                    1,
+                    min(8, max_concurrency // max(1, cache_job_count)),
+                )
+                if shards_per_job > 1:
+                    plan = _prepare_snapshot_cache_shards(
+                        job["raw_src"],
+                        job["snapshot"].display_name,
+                        job["dimension"],
+                        crop_bounds,
+                        shards_per_job,
+                        cancel_event,
+                        log,
+                    )
+                    job["shard_plan"] = plan
+                    shard_tmpdirs.append(plan["tmpdir"])
+                    if len(plan["shards"]) > 1:
+                        for shard_index in range(len(plan["shards"])):
+                            pending_shard_tasks.append((job, shard_index))
+                        return
+                    pending_shard_tasks.append((job, 0))
                     return
-                for fut, (snapshot, zip_i, _start, _src, _stage) in reversed(futures_snapshot):
-                    if to_trim <= 0:
-                        break
-                    if fut.done() or fut.running():
-                        continue
-                    if fut.cancel():
-                        with frame_lock:
-                            in_flight_frames.pop(fut, None)
+                _submit_cache_task(job)
+
+            def _try_submit_more() -> None:
+                """Prioritize ready frames, then active shard work, then new cache jobs."""
+                while len(submitted_futures) + len(cache_futures) < max_concurrency:
+                    active_frames, _raw_active = _inflight_counts()
+                    available_ram_gb = 3.0
+                    if has_psutil:
                         try:
-                            submitted_futures.remove(fut)
-                        except ValueError:
-                            pass
-                        pending_zips_queue.appendleft((snapshot, zip_i))
-                        to_trim -= 1
+                            available_ram_gb = float(psutil.virtual_memory().available) / (1024.0 ** 3)
+                        except Exception as exc:
+                            log(
+                                f"[MEMORY] Could not query available RAM; using 3 GB fallback: "
+                                f"{type(exc).__name__}: {exc}"
+                            )
+                    max_frame_renders = max(
+                        1,
+                        min(current_concurrency, int(available_ram_gb / 12.0)),
+                    )
+                    if (
+                        pending_zips_queue
+                        and active_frames < current_concurrency
+                        and active_frames < max_frame_renders
+                    ):
+                        snapshot, zip_i = pending_zips_queue.popleft()
+                        if _can_submit_snapshot(snapshot):
+                            submitted_futures.append(submit_frame(snapshot, zip_i))
+                            log(
+                                f"[POOL DISPATCH] frame={zip_i:03d} dispatched "
+                                f"active={_inflight_counts()[0]} target={current_concurrency}"
+                            )
+                            continue
+                        pending_zips_queue.append((snapshot, zip_i))
+                    if pending_shard_tasks:
+                        job, shard_index = pending_shard_tasks.popleft()
+                        _submit_cache_task(job, shard_index)
+                        continue
+                    if pending_cache_queue and not stop_cache_starts:
+                        _prepare_cache_job(pending_cache_queue.popleft())
+                        continue
+                    break
 
             # Remove hard concurrency cap: allow as many as CPU and RAM allow
             submitted_futures = []
@@ -7561,44 +8480,138 @@ def worker_run(snapshots: List[SnapshotInput],
 
             # Process as frames complete and dynamically submit more
             last_block_update = time.time()
-            while submitted_futures or pending_zips_queue:
+            while (
+                submitted_futures
+                or pending_zips_queue
+                or cache_futures
+                or pending_cache_queue
+                or pending_shard_tasks
+            ):
                 if cancel_event.is_set():
-                    log("-" * 60)
                     stop_mode = str((stop_control or {}).get("mode", "partial_gif")).strip().lower()
                     if stop_mode == "immediate":
+                        log("-" * 60)
                         log("Stop requested (immediate). Ending render now; GIF build will be skipped.")
-                    else:
-                        log("Stop requested (partial GIF). Ending render and building GIF from completed frames.")
-                    break
-
-                # Check CPU usage every N seconds and adjust concurrency
+                        break
+                    if not stop_cache_starts:
+                        log("-" * 60)
+                        log("Stop requested (partial GIF). Finishing ready frames; stopping cache dispatch.")
+                        stop_cache_starts = True
+                        pending_cache_queue.clear()
+                        pending_shard_tasks.clear()
+                        try:
+                            Path(cache_cancel_path).touch()
+                        except OSError:
+                            pass
                 now = time.time()
-                if has_psutil and (now - last_cpu_check) > cpu_check_interval:
+                for future, info in list(cache_futures.items()):
                     try:
-                        cpu_pct = psutil.cpu_percent(interval=0.2)
-                        cpu_samples.append(float(cpu_pct))
-                        avg_cpu = (sum(cpu_samples) / len(cpu_samples)) if cpu_samples else float(cpu_pct)
-                        if (now - last_concurrency_change) >= concurrency_cooldown:
-                            # Aim for a responsive-but-busy target around 75-85%.
-                            if avg_cpu < target_cpu_low and current_concurrency < max_concurrency:
-                                step = 2 if avg_cpu < max(20, target_cpu_low - 15) else 1
-                                new_conc = min(max_concurrency, current_concurrency + step)
-                                if new_conc != current_concurrency:
-                                    current_concurrency = new_conc
-                                    last_concurrency_change = now
-                                    log(f"CPU {avg_cpu:.0f}% avg (low) → increasing concurrent frames to {current_concurrency}")
-                            elif avg_cpu > target_cpu_high and current_concurrency > min_concurrency:
-                                step = 2 if avg_cpu > min(99, target_cpu_high + 10) else 1
-                                new_conc = max(min_concurrency, current_concurrency - step)
-                                if new_conc != current_concurrency:
-                                    current_concurrency = new_conc
-                                    last_concurrency_change = now
-                                    log(f"CPU {avg_cpu:.0f}% avg (high) → decreasing concurrent frames to {current_concurrency}")
-                                    trim_to_target_concurrency()
-                        last_cpu_check = now
-                    except Exception:
+                        with open(info["progress_path"], "r", encoding="utf-8") as progress_file:
+                            payload = json.load(progress_file)
+                        current = int(payload.get("current", 0))
+                        total = max(1, int(payload.get("total", 1)))
+                        marker = (current, total)
+                        if marker != info.get("last_progress"):
+                            previous = info.get("last_progress")
+                            if previous is not None:
+                                delta = max(0, current - int(previous[0]))
+                                if delta:
+                                    progress_events.append((now, float(delta)))
+                            info["last_progress"] = marker
+                    except (OSError, ValueError, json.JSONDecodeError, TypeError):
                         pass
+                    try:
+                        with open(info["log_path"], "r", encoding="utf-8") as worker_log:
+                            worker_log.seek(info["log_offset"])
+                            new_lines = worker_log.read()
+                            info["log_offset"] = worker_log.tell()
+                        for line in new_lines.splitlines():
+                            log(f"[CACHE OUTPUT] {line}")
+                    except OSError:
+                        pass
+                    if not future.done():
+                        continue
 
+                    cache_futures.pop(future, None)
+                    job = info["job"]
+                    shard_index = info["shard_index"]
+                    job.get("active_tasks", set()).discard(shard_index)
+                    try:
+                        built_path, _cache_stats = future.result()
+                    except Exception as exc:
+                        if cancel_event.is_set() and stop_cache_starts:
+                            job["cancelled"] = True
+                            log(
+                                f"[CACHE OUTPUT] Stopped cache build for "
+                                f"{job['snapshot'].display_name}: {type(exc).__name__}"
+                            )
+                            if not job.get("active_tasks"):
+                                cache_jobs_active.pop(job["prep_index"], None)
+                            continue
+                        raise RuntimeError(
+                            f"Could not build cache for {job['snapshot'].display_name}: "
+                            f"{type(exc).__name__}: {exc}"
+                        ) from exc
+                    if job.get("cancelled"):
+                        if not job.get("active_tasks"):
+                            cache_jobs_active.pop(job["prep_index"], None)
+                        continue
+
+                    plan = job.get("shard_plan")
+                    if plan and len(plan["shards"]) > 1:
+                        completed_shards = job.setdefault("completed_shards", [])
+                        completed_shards.append((int(shard_index), built_path))
+                        if len(completed_shards) < len(plan["shards"]):
+                            continue
+                        shard_paths = [path for _index, path in sorted(completed_shards)]
+                        all_coords = [
+                            coord
+                            for shard in plan["shards"]
+                            for coord in shard["coords"]
+                        ]
+                        _merge_shard_cache_files(
+                            job["cache_path"],
+                            shard_paths,
+                            job["raw_src"],
+                            job["cache_mode"],
+                            job["dimension"],
+                            job["y_min"],
+                            job["y_max"],
+                            all_coords,
+                            crop_bounds,
+                            job["ephemeral"],
+                        )
+                        built_path = job["cache_path"]
+                    elif plan and shard_index == 0:
+                        built_path = job["cache_path"]
+
+                    if plan:
+                        shutil.rmtree(plan["tmpdir"], ignore_errors=True)
+                        if plan["tmpdir"] in shard_tmpdirs:
+                            shard_tmpdirs.remove(plan["tmpdir"])
+                    cache_jobs_active.pop(job["prep_index"], None)
+                    original = job["snapshot"]
+                    prepared = SnapshotInput(
+                        kind="cache",
+                        path=built_path,
+                        display_name=original.display_name,
+                        sort_name=original.sort_name,
+                        raw_path=job["raw_src"],
+                        cache_path=built_path,
+                        warning=original.warning,
+                    )
+                    prepared_snapshots[job["prep_index"] - 1] = prepared
+                    frame_no_by_path[prepared.path] = int(job["frame_no"])
+                    frame_png_by_path[prepared.path] = job["frame_png"]
+                    pending_zips_queue.append((prepared, int(job["prep_index"])))
+                    caches_ready_count += 1
+                    cache_done_jobs += 1
+                    log(
+                        f"[CACHE OUTPUT] Cache ready for {original.display_name}; "
+                        "queued frame render."
+                    )
+
+                _try_submit_more()
                 # Check for stuck frames every stuck_frame_check_interval
                 if (now - last_stuck_check) > stuck_frame_check_interval:
                     stuck_frames = []
@@ -7707,6 +8720,8 @@ def worker_run(snapshots: List[SnapshotInput],
 
                 # Wait for next frame to complete with a short timeout so we can poll CPU and submit more
                 try:
+                    if not submitted_futures:
+                        raise TimeoutError
                     completed_future = next(as_completed(submitted_futures, timeout=0.5))
                     submitted_futures.remove(completed_future)
                     try:
@@ -7720,6 +8735,7 @@ def worker_run(snapshots: List[SnapshotInput],
                         )
                         if success:
                             if snapshot:
+                                frame_done_zips.add(int(zip_i))
                                 frame_no = frame_no_by_path.get(snapshot.path, zip_i)
                                 frame_png = frame_png_by_path.get(snapshot.path, os.path.join(frames_dir, f"frame_{zip_i:04d}.png"))
                                 rendered_frames.append((frame_no, frame_png, bounds))
@@ -7740,13 +8756,20 @@ def worker_run(snapshots: List[SnapshotInput],
                                 repeated_error_count = 0
                         else:
                             if snapshot:
+                                frame_done_zips.add(int(zip_i))
                                 reason = error_reason or "Render failed"
                                 render_chunk_state[snapshot.path][0] = render_chunk_state[snapshot.path][1]
-                                skipped.append((name, reason, error_log_path or ""))
-                                log(f"[FRAME FAILED] {name}: {reason}")
+                                if _is_memory_render_failure(reason):
+                                    memory_retry_queue.append(
+                                        (snapshot, zip_i, _source_label(snapshot, _stage))
+                                    )
+                                    log(f"[FRAME MEMORY RETRY QUEUED] {name}: {reason}")
+                                else:
+                                    skipped.append((name, reason, error_log_path or ""))
+                                    log(f"[FRAME FAILED] {name}: {reason}")
                                 if error_log_path:
                                     log(f"  error log: {error_log_path}")
-                                if not rendered_frames:
+                                if not _is_memory_render_failure(reason) and not rendered_frames:
                                     if reason == last_error_reason:
                                         repeated_error_count += 1
                                     else:
@@ -7758,6 +8781,13 @@ def worker_run(snapshots: List[SnapshotInput],
                                         status("Aborted early due to repeated identical frame failures.", reason)
                                         cancel_event.set()
                                         pending_zips_queue.clear()
+                                        pending_cache_queue.clear()
+                                        pending_shard_tasks.clear()
+                                        stop_cache_starts = True
+                                        try:
+                                            Path(cache_cancel_path).touch()
+                                        except OSError:
+                                            pass
                                         break
                     except Exception as e:
                         log(f"Error collecting frame result: {e}")
@@ -7770,15 +8800,22 @@ def worker_run(snapshots: List[SnapshotInput],
                         if crashed_info is not None:
                             crashed_snapshot, crashed_zip_i, _, crashed_src, _ = crashed_info
                             crashed_name = getattr(crashed_snapshot, "display_name", str(crashed_snapshot)) if crashed_snapshot else "unknown"
-                            skipped.append((crashed_name, f"Worker exception: {type(e).__name__}: {e}", ""))
-                            log(f"[FRAME CRASH] #{crashed_zip_i} {crashed_name}: {type(e).__name__}: {e}")
+                            crash_reason = f"Worker exception: {type(e).__name__}: {e}"
+                            if crashed_snapshot and _is_memory_render_failure(crash_reason):
+                                frame_done_zips.add(int(crashed_zip_i))
+                                memory_retry_queue.append(
+                                    (crashed_snapshot, crashed_zip_i, str(crashed_src))
+                                )
+                                log(f"[FRAME MEMORY RETRY QUEUED] #{crashed_zip_i} {crashed_name}: {crash_reason}")
+                            else:
+                                skipped.append((crashed_name, crash_reason, ""))
+                                log(f"[FRAME CRASH] #{crashed_zip_i} {crashed_name}: {crash_reason}")
                 except TimeoutError:
                     # No frames completed in timeout; keep looping to check CPU and submit more
                     pass
 
                 # Try to submit more frames if we're below target concurrency
-                if not cancel_event.is_set():
-                    _try_submit_more()
+                _try_submit_more()
 
                 # Update overall progress (block-based)
                 rendered_count = len(rendered_frames)
@@ -7788,13 +8825,22 @@ def worker_run(snapshots: List[SnapshotInput],
                 pending = len(pending_zips_queue)
 
 
-                status("Rendering timelapse...", f"{in_flight} in-flight | {pending} queued")
+                status(
+                    "Rendering timelapse...",
+                    f"Completed frames: {finished_count}/{total_zips} | "
+                    f"Caches ready: {caches_ready_count}/{total_zips} | "
+                    f"{in_flight + len(cache_futures)} in-flight | {pending} queued",
+                )
                 _send_progress_eta_update(in_flight, pending, finished_count)
                 if repeated_error_abort:
                     break
         finally:
             _unregister_process_pool(frame_executor)
-            if cancel_event.is_set() or force_early_shutdown:
+            immediate_stop = (
+                cancel_event.is_set()
+                and str((stop_control or {}).get("mode", "partial_gif")).strip().lower() == "immediate"
+            )
+            if immediate_stop or force_early_shutdown:
                 try:
                     frame_executor.shutdown(wait=False, cancel_futures=True)
                 except Exception:
@@ -7805,17 +8851,20 @@ def worker_run(snapshots: List[SnapshotInput],
                     frame_executor.shutdown(wait=True)
                 except Exception:
                     pass
+            for shard_tmpdir in list(shard_tmpdirs):
+                shutil.rmtree(shard_tmpdir, ignore_errors=True)
+            shard_tmpdirs.clear()
 
-        # If we bailed out due stalled workers, retry those specific frames serially
-        # in the parent process so we can recover from child-process deadlocks.
+        # Retry stalled and memory-constrained frames serially after the main pool stops.
         retry_items: List[Tuple[SnapshotInput, int, str]] = []
         if force_early_shutdown:
             retry_items.extend(stalled_retry_items)
             retry_items.extend(queued_retry_items)
+        retry_items.extend(memory_retry_queue)
 
         if retry_items and (not cancel_event.is_set()):
             log("-" * 60)
-            log(f"[STALL] Retrying {len(retry_items)} frame(s) sequentially after stall...")
+            log(f"[RETRY] Retrying {len(retry_items)} frame(s) sequentially after the main pool stopped...")
             for i_retry, (snapshot, zip_i, src_label) in enumerate(retry_items):
                 name = snapshot.display_name
                 frame_no = frame_no_by_path.get(snapshot.path, zip_i)
@@ -8037,11 +9086,13 @@ def worker_run(snapshots: List[SnapshotInput],
                 f"compiling {len(rendered_frames_sorted)} available frame(s)."
             )
         aligned_dir = os.path.join(frames_dir, "aligned")
-        gif_frame_paths = align_and_composite_frames(rendered_frames_sorted, aligned_dir, log)
-        gif_frame_paths = [
-            path for path in gif_frame_paths
+        aligned_paths = align_and_composite_frames(rendered_frames_sorted, aligned_dir, log)
+        aligned_frame_pairs = [
+            (frame, path)
+            for frame, path in zip(rendered_frames_sorted, aligned_paths)
             if os.path.isfile(path) and os.path.getsize(path) > 0
         ]
+        gif_frame_paths = [path for _frame, path in aligned_frame_pairs]
         if not gif_frame_paths:
             raise RuntimeError("Frame alignment produced no usable images for GIF compilation.")
 
@@ -8049,9 +9100,7 @@ def worker_run(snapshots: List[SnapshotInput],
         if label_mode.strip().lower() != "no label":
             labeled_count = 0
             missing_count = 0
-            for i, (frame_no, _frame_png, _bounds) in enumerate(rendered_frames_sorted):
-                if i >= len(gif_frame_paths):
-                    break
+            for (frame_no, _frame_png, _bounds), label_path in aligned_frame_pairs:
                 snap = snapshot_by_frame_no.get(int(frame_no))
                 if snap is None:
                     continue
@@ -8059,7 +9108,7 @@ def worker_run(snapshots: List[SnapshotInput],
                 if not label_text:
                     missing_count += 1
                     continue
-                if _overlay_frame_label(gif_frame_paths[i], label_text):
+                if _overlay_frame_label(label_path, label_text, log):
                     labeled_count += 1
             log(
                 f"[LABEL] Mode='{label_mode}' applied to {labeled_count}/{len(rendered_frames_sorted)} frame(s)"
@@ -8121,6 +9170,9 @@ def worker_run(snapshots: List[SnapshotInput],
             log("-" * 60)
             log(f"Wrote skip report: {skipped_report}")
         
+        if not bool(getattr(opt, "keep_frames", False)):
+            shutil.rmtree(frames_dir, ignore_errors=True)
+            shutil.rmtree(aligned_dir, ignore_errors=True)
         run_log.close()
         cleanup_ephemeral_caches()
 
@@ -8328,238 +9380,198 @@ def cache_build_worker(
     ``World_overworld.wmtt4mc`` and ``World_nether.wmtt4mc``.
     A single ``cache_done`` message is emitted when all dimensions finish.
     """
-    # Normalise to list
     if isinstance(dimensions, str):
         dimensions = [dimensions]
-    dimensions = [d for d in dimensions if d]
-    if not dimensions:
-        dimensions = ["minecraft:overworld"]
-
-    n_snaps = len(snapshots)
-    n_dims = len(dimensions)
-    total_items = n_snaps * n_dims
-
-    total_built = 0
-    total_skipped = 0
-    total_failed = 0
-    problem_files: List[Dict[str, Any]] = []
-
-    # Cache builds are independent per snapshot/dimension, but each build
-    # owns an Amulet world handle. Keep concurrency bounded and conservative
-    # on small-memory machines.
-    cache_concurrency = max(1, min(8, int(os.cpu_count() or 1)))
+    dimensions = [dimension for dimension in dimensions if dimension] or ["minecraft:overworld"]
+    work_items = [
+        (index, snapshot, dimension)
+        for index, (snapshot, dimension) in enumerate(
+            ((snapshot, dimension) for snapshot in snapshots for dimension in dimensions), start=1
+        )
+    ]
+    total_items = len(work_items)
     try:
-        import psutil
-        available_gb = float(psutil.virtual_memory().available) / (1024.0 ** 3)
-        if available_gb < 8:
-            cache_concurrency = min(cache_concurrency, 2)
-        elif available_gb < 16:
-            cache_concurrency = min(cache_concurrency, 4)
+        import psutil as _psutil
+        has_psutil = True
     except Exception:
-        pass
+        has_psutil = False
+    worker_count = _compute_optimal_worker_count(has_psutil)
+    total_built = total_skipped = total_failed = 0
+    problem_files: List[Dict[str, Any]] = []
+    job_dir = tempfile.mkdtemp(prefix="tm4mc_cache_jobs_")
+    cancel_path = os.path.join(job_dir, "cancel")
+    progress_events: deque = deque()
+    progress_state: Dict[int, Dict[str, Any]] = {}
+    futures: Dict[Any, Tuple[int, str, str, str, str]] = {}
 
-    progress_lock = threading.Lock()
-    progress_totals: Dict[int, int] = {}
-    progress_done: Dict[int, int] = {}
-    progress_active: set = set()
-    progress_finished: set = set()
-    progress_samples: deque = deque(maxlen=75)
-    progress_last_seen: Dict[int, Tuple[int, float]] = {}
+    def log(message: str) -> None:
+        msgq.put(("log", message))
 
-    def _estimate_chunks(source_path: str) -> int:
-        try:
-            if os.path.isfile(source_path):
-                return max(1, int(os.path.getsize(source_path) / 20000))
-            if os.path.isdir(source_path):
-                size = 0
-                for root, _dirs, files in os.walk(source_path):
-                    for name in files:
-                        size += os.path.getsize(os.path.join(root, name))
-                return max(1, int(size / 80000))
-        except Exception:
-            pass
-        return 5000
-
-    def _emit_progress() -> None:
-        with progress_lock:
-            totals = sum(progress_totals.values())
-            done = sum(min(progress_done.get(i, 0), total) for i, total in progress_totals.items())
-            remaining = max(0, totals - done)
-            avg = sum(progress_samples) / len(progress_samples) if progress_samples else 0.0
-            eta_seconds = remaining * avg if len(progress_samples) >= 75 and avg > 0 else None
-            active = len(progress_active)
-            finished = len(progress_finished)
-            total_items_now = max(1, total_items)
-        msgq.put((
-            "progress_update",
-            {
-                "completed": finished,
-                "in_progress": active,
-                "total": total_items_now,
-                "eta_str": format_eta_seconds(eta_seconds),
-                "eta_seconds": eta_seconds,
-                "active_chunk_progress": (
-                    sum(
-                        min(1.0, progress_done.get(i, 0) / max(1, progress_totals.get(i, 1)))
-                        for i in progress_active
-                    ) / max(1, active)
-                    if active else 0.0
-                ),
-                "phase": "cache",
-            },
-        ))
-
-    def log(msg: str):
-        msgq.put(("log", msg))
-
-    # Enumerate all (snapshot, dimension) work items up front.
-    work_items: List[Tuple[int, Any, str]] = []  # (item_index, snapshot, dimension)
-    for snap_idx, snapshot in enumerate(snapshots):
-        for dim_idx, dimension in enumerate(dimensions):
-            work_items.append((len(work_items) + 1, snapshot, dimension))
-
-    def _build_one(item_index: int, snapshot: Any, dimension: str) -> Dict[str, Any]:
-        """Build (or skip) a single cache entry.  Runs in a thread-pool thread."""
-        if cancel_event.is_set():
-            return {"status": "cancelled", "item_index": item_index}
-
-        dim_label = dimension.replace("minecraft:", "").replace("the_", "")
-        source_path = snapshot.raw_path or snapshot.path
-        cache_path = sidecar_cache_path(source_path, dimension, cache_mode)
-        display_name = snapshot.display_name
-        item_label = f"{display_name} [{dim_label}]" if n_dims > 1 else display_name
-
-        with progress_lock:
-            progress_totals[item_index] = _estimate_chunks(source_path)
-            progress_done[item_index] = 0
-            progress_active.add(item_index)
-        _emit_progress()
-
-        if os.path.isfile(cache_path) and _cache_matches_requested_settings(
-            cache_path, source_path, cache_mode, dimension, y_min, y_max
-        ):
-            log(f"Skipping up-to-date cache: {item_label}")
-            with progress_lock:
-                progress_done[item_index] = progress_totals[item_index]
-                progress_active.discard(item_index)
-                progress_finished.add(item_index)
-            _emit_progress()
-            return {"status": "skipped", "item_index": item_index, "item_label": item_label}
-
-        msgq.put(("status", (
-            f"Building cache: {item_label}",
-            f"Mode: {cache_mode} | Y=[{y_min},{y_max}] | {cache_concurrency} parallel",
-        )))
-
-        try:
-            cache_stats: Dict[str, Any] = {}
-
-            def cache_progress(current: int, total: int, _fraction: float) -> None:
-                now = time.time()
-                with progress_lock:
-                    previous_current, previous_time = progress_last_seen.get(item_index, (0, now))
-                    delta = max(0, int(current) - previous_current)
-                    if delta and now > previous_time:
-                        progress_samples.extend([(now - previous_time) / delta] * delta)
-                    progress_last_seen[item_index] = (int(current), now)
-                    progress_totals[item_index] = max(1, int(total))
-                    progress_done[item_index] = int(current)
-                _emit_progress()
-
-            build_snapshot_cache(
-                snapshot, cache_mode, dimension, y_min, y_max,
-                stop_on_bad_chunk_data=bool(stop_on_bad_chunk_data),
-                log_cb=log, progress_cb=cache_progress, cancel_event=cancel_event,
-                stats_out=cache_stats,
-            )
-            return {
-                "status": "built",
-                "item_index": item_index,
-                "item_label": item_label,
-                "cache_stats": cache_stats,
-            }
-        except CancelledError:
-            with progress_lock:
-                progress_active.discard(item_index)
-            return {"status": "cancelled", "item_index": item_index}
-        except RuntimeError as e:
-            msg = str(e)
-            if "no chunks found" in msg.lower():
-                log(f"Skipping {item_label}: dimension has no chunks ({msg})")
-                return {"status": "skipped_no_chunks", "item_index": item_index,
-                        "item_label": item_label}
-            log(f"Cache build failed for {item_label}: {type(e).__name__}: {e}")
-            log(traceback.format_exc())
-            return {"status": "failed", "item_index": item_index,
-                    "item_label": item_label}
-        except Exception as e:
-            log(f"Cache build failed for {item_label}: {type(e).__name__}: {e}")
-            log(traceback.format_exc())
-            return {"status": "failed", "item_index": item_index,
-                    "item_label": item_label}
-
-    try:
-        with ThreadPoolExecutor(max_workers=cache_concurrency) as ex:
-            futures = {
-                ex.submit(_build_one, item_idx, snap, dim): (item_idx, snap, dim)
-                for item_idx, snap, dim in work_items
-            }
-            for fut in as_completed(futures):
-                if cancel_event.is_set():
-                    break
-                result = fut.result()
-                status_val = result.get("status", "")
-                item_index = int(result.get("item_index", 0) or 0)
-                with progress_lock:
-                    progress_active.discard(item_index)
-                    progress_finished.add(item_index)
-                    if item_index in progress_totals and status_val in ("built", "skipped", "skipped_no_chunks"):
-                        progress_done[item_index] = progress_totals[item_index]
-                if status_val == "built":
-                    total_built += 1
-                    cstats = result.get("cache_stats")
-                    if isinstance(cstats, dict):
-                        skipped_n = int(cstats.get("chunks_skipped", 0) or 0)
-                        total_n = int(cstats.get("total_chunks", 0) or 0)
-                        if skipped_n > 0 and total_n > 0:
-                            problem_files.append({
-                                "file": str(result.get("item_label", "")),
-                                "skipped_chunks": skipped_n,
-                                "total_chunks": total_n,
-                                "skipped_percent": float(cstats.get("skipped_percent", 0.0) or 0.0),
-                                "reasons": dict(cstats.get("skipped_by_reason", {})),
-                            })
-                elif status_val in ("skipped", "skipped_no_chunks"):
-                    total_skipped += 1
-                elif status_val == "failed":
-                    total_failed += 1
-                elif status_val == "cancelled":
-                    pass
-                _emit_progress()
-
-        if cancel_event.is_set():
-            raise CancelledError("Cancelled during cache build.")
-
-        _emit_progress()
-        msgq.put(("cache_done", {
-            "built": total_built,
-            "skipped": total_skipped,
-            "failed": total_failed,
-            "total": total_items,
-            "mode": cache_mode,
-            "problem_files": problem_files,
+    def emit_progress() -> None:
+        states = list(progress_state.values())
+        total_chunks = sum(max(1, int(state["total"])) for state in states)
+        done_chunks = sum(min(int(state["current"]), int(state["total"])) for state in states)
+        active_states = [
+            state for state in states
+            if not state["finished"] and os.path.isfile(state["progress_path"])
+        ]
+        remaining = max(0, total_chunks - done_chunks)
+        now = time.time()
+        while progress_events and progress_events[0][0] < now - 30.0:
+            progress_events.popleft()
+        window_units = sum(units for _timestamp, units in progress_events)
+        window_span = now - progress_events[0][0] if progress_events else 0.0
+        eta = (
+            remaining / (window_units / window_span)
+            if window_span >= 10.0 and window_units >= 200 and window_span > 0
+            else None
+        )
+        msgq.put(("progress_update", {
+            "completed": sum(1 for state in states if state["finished"]),
+            "in_progress": min(len(active_states), worker_count),
+            "total": max(1, total_items),
+            "eta_str": format_eta_seconds(eta),
+            "eta_seconds": eta,
+            "active_chunk_progress": (
+                sum(min(1.0, state["current"] / max(1, state["total"])) for state in active_states)
+                / len(active_states) if active_states else 0.0
+            ),
+            "phase": "cache",
         }))
-    except CancelledError:
+
+    def poll_worker_files() -> None:
+        now = time.time()
+        for item_index, state in progress_state.items():
+            progress_path = state["progress_path"]
+            log_path = state["log_path"]
+            try:
+                with open(progress_path, "r", encoding="utf-8") as stream:
+                    payload = json.load(stream)
+                current = int(payload.get("current", 0))
+                total = max(1, int(payload.get("total", state["total"])))
+                previous = int(state["current"])
+                delta = max(0, current - previous)
+                if delta:
+                    progress_events.append((now, float(delta)))
+                state.update(current=current, total=total, last_time=now)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+            try:
+                with open(log_path, "r", encoding="utf-8") as stream:
+                    stream.seek(state["log_offset"])
+                    additions = stream.read()
+                    state["log_offset"] = stream.tell()
+                for line in additions.splitlines():
+                    log(line)
+            except OSError:
+                pass
+
+    pool = None
+    try:
+        pool = ProcessPoolExecutor(
+            max_workers=worker_count,
+            mp_context=multiprocessing.get_context("spawn"),
+        )
+        _register_process_pool(pool)
+        log(f"Cache process pool: {worker_count} worker(s) (target ~85% CPU).")
+
+        for item_index, snapshot, dimension in work_items:
+            source_path = snapshot.raw_path or snapshot.path
+            cache_path = sidecar_cache_path(source_path, dimension, cache_mode)
+            dim_label = dimension.replace("minecraft:", "").replace("the_", "")
+            item_label = f"{snapshot.display_name} [{dim_label}]" if len(dimensions) > 1 else snapshot.display_name
+            progress_path = os.path.join(job_dir, f"progress_{item_index:04d}.json")
+            log_path = os.path.join(job_dir, f"worker_{item_index:04d}.log")
+            estimated_chunks = max(1, int(os.path.getsize(source_path) / 20000)) if os.path.isfile(source_path) else 5000
+            progress_state[item_index] = {
+                "current": 0, "total": estimated_chunks, "last_time": time.time(),
+                "finished": False, "progress_path": progress_path, "log_path": log_path,
+                "log_offset": 0, "item_label": item_label,
+            }
+            if os.path.isfile(cache_path) and _cache_matches_requested_settings(cache_path, source_path, cache_mode, dimension, y_min, y_max):
+                log(f"Skipping up-to-date cache: {item_label}")
+                progress_state[item_index].update(finished=True, current=estimated_chunks)
+                total_skipped += 1
+                emit_progress()
+                continue
+            msgq.put(("status", (
+                f"Building cache: {item_label}",
+                f"Mode: {cache_mode} | Y=[{y_min},{y_max}] | {worker_count} process workers",
+            )))
+            future = pool.submit(
+                _build_snapshot_cache_process,
+                snapshot, cache_mode, dimension, y_min, y_max,
+                bool(stop_on_bad_chunk_data), cache_path, None, False,
+                progress_path, cancel_path, log_path,
+            )
+            futures[future] = (item_index, item_label, cache_path, progress_path, log_path)
+
+        pending = set(futures)
+        while pending:
+            if cancel_event.is_set():
+                Path(cancel_path).touch()
+                for future in pending:
+                    future.cancel()
+                break
+            poll_worker_files()
+            emit_progress()
+            completed = [future for future in pending if future.done()]
+            if not completed:
+                time.sleep(0.25)
+                continue
+            for future in completed:
+                pending.remove(future)
+                item_index, item_label, cache_path, _progress_path, _log_path = futures[future]
+                state = progress_state[item_index]
+                try:
+                    _built_path, cache_stats = future.result()
+                    total_built += 1
+                    state.update(finished=True, current=state["total"])
+                    skipped_n = int(cache_stats.get("chunks_skipped", 0) or 0)
+                    total_n = int(cache_stats.get("total_chunks", 0) or 0)
+                    if skipped_n and total_n:
+                        problem_files.append({
+                            "file": item_label,
+                            "skipped_chunks": skipped_n,
+                            "total_chunks": total_n,
+                            "skipped_percent": float(cache_stats.get("skipped_percent", 0.0) or 0.0),
+                            "reasons": dict(cache_stats.get("skipped_by_reason", {})),
+                        })
+                except Exception as exc:
+                    state.update(finished=True, current=state["total"])
+                    if "no chunks found" in str(exc).lower():
+                        total_skipped += 1
+                        log(f"Skipping {item_label}: {exc}")
+                    else:
+                        total_failed += 1
+                        log(f"Cache build failed for {item_label}: {type(exc).__name__}: {exc}")
+                emit_progress()
+
+        if cancel_event.is_set():
+            _force_stop_registered_pools(log_cb=log)
+            msgq.put(("cache_done", {
+                "built": total_built, "skipped": total_skipped, "failed": total_failed,
+                "total": total_items, "mode": cache_mode, "problem_files": problem_files,
+                "cancelled": True,
+            }))
+            return
+
+        poll_worker_files()
+        emit_progress()
         msgq.put(("cache_done", {
-            "built": total_built,
-            "skipped": total_skipped,
-            "total": total_items,
-            "mode": cache_mode,
-            "problem_files": problem_files,
-            "cancelled": True,
+            "built": total_built, "skipped": total_skipped, "failed": total_failed,
+            "total": total_items, "mode": cache_mode, "problem_files": problem_files,
         }))
     except Exception:
         msgq.put(("error", traceback.format_exc()))
+    finally:
+        if pool is not None:
+            _unregister_process_pool(pool)
+            try:
+                pool.shutdown(wait=not cancel_event.is_set(), cancel_futures=cancel_event.is_set())
+            except Exception:
+                pass
+        shutil.rmtree(job_dir, ignore_errors=True)
 
 
 def debug_one_chunk_worker(
@@ -8604,7 +9616,7 @@ def debug_one_chunk_worker(
         status(f"Debug: extracting {name}…", "")
 
         with tempfile.TemporaryDirectory() as tmp:
-            extract_root, candidates = unzip_world_find_roots(zip_path, tmp)
+            extract_root, candidates = unzip_world_find_roots(zip_path, tmp, opt.dimension)
             if not candidates:
                 raise RuntimeError(f"No level.dat found after extraction. Extracted to: {extract_root}")
 
@@ -10828,57 +11840,44 @@ class App(tk.Tk):
 
     def _sync_cache_controls_for_crop(self):
         crop_enabled = bool(self.limit_enabled_var.get()) and (not bool(self.auto_crop_90_var.get()))
-        non_original_target = not self._is_original_timelapse_target()
-
+        current_mode = self.cache_mode_var.get().strip().lower()
+        original_target = self._is_original_timelapse_target()
         if crop_enabled:
-            mode = self.cache_mode_var.get().strip() or CACHE_MODE_SURFACE
-            if mode != CACHE_MODE_NONE:
-                self._cache_mode_before_crop = mode
-                self.cache_mode_var.set(CACHE_MODE_NONE)
+            if current_mode != CACHE_MODE_NONE:
+                self._cache_mode_before_crop = current_mode
+                self._cache_mode_restore = current_mode
+            self.cache_mode_var.set(CACHE_MODE_NONE)
             self.cache_crop_note_var.set("No cache files will be generated while crop is enabled.")
-            try:
-                if self.cache_mode_combo is not None:
-                    self.cache_mode_combo.configure(state="disabled")
-            except Exception:
-                pass
-            try:
-                if hasattr(self, "cache_btn"):
-                    self.cache_btn.configure(state="disabled")
-            except Exception:
-                pass
-            return
-
-        if non_original_target:
-            mode = self.cache_mode_var.get().strip() or CACHE_MODE_SURFACE
-            if mode != CACHE_MODE_NONE:
-                self._cache_mode_before_target = mode
-                self.cache_mode_var.set(CACHE_MODE_NONE)
-            self.cache_crop_note_var.set("Output cache mode is disabled unless Video resolution is set to Original (no scaling).")
-            if bool(self.busy_var.get()):
-                return
-            try:
-                if self.cache_mode_combo is not None:
-                    self.cache_mode_combo.configure(state="disabled")
-            except Exception:
-                pass
-            return
-
-        if self.cache_mode_var.get().strip() == CACHE_MODE_NONE:
-            if self._cache_mode_before_target in (CACHE_MODE_SURFACE, CACHE_MODE_ALL_BLOCKS):
-                self.cache_mode_var.set(self._cache_mode_before_target)
-            elif self._cache_mode_before_crop in (CACHE_MODE_SURFACE, CACHE_MODE_ALL_BLOCKS):
-                self.cache_mode_var.set(self._cache_mode_before_crop)
-        self.cache_crop_note_var.set("")
+        elif not original_target:
+            if current_mode != CACHE_MODE_NONE:
+                self._cache_mode_before_target = current_mode
+                self._cache_mode_restore = current_mode
+            self.cache_mode_var.set(CACHE_MODE_NONE)
+            self.cache_crop_note_var.set(
+                "Output cache mode is disabled unless Video resolution is set to Original (no scaling)."
+            )
+        else:
+            if current_mode == CACHE_MODE_NONE:
+                restore_mode = (
+                    getattr(self, "_cache_mode_restore", None)
+                    or self._cache_mode_before_crop
+                    or self._cache_mode_before_target
+                    or CACHE_MODE_SURFACE
+                )
+                self.cache_mode_var.set(restore_mode)
+            self.cache_crop_note_var.set("")
         if bool(self.busy_var.get()):
             return
         try:
             if self.cache_mode_combo is not None:
-                self.cache_mode_combo.configure(state="readonly")
+                self.cache_mode_combo.configure(
+                    state="disabled" if crop_enabled or not original_target else "readonly"
+                )
         except Exception:
             pass
         try:
             if hasattr(self, "cache_btn"):
-                self.cache_btn.configure(state="normal")
+                self.cache_btn.configure(state="disabled" if crop_enabled else "normal")
         except Exception:
             pass
 
@@ -11567,8 +12566,7 @@ class App(tk.Tk):
             if choice:
                 self.stop_control["mode"] = "partial_gif"
                 self.cancel_event.set()
-                _force_stop_registered_pools(log_cb=lambda m: self._log(m, "timelapse"))
-                self._set_status("Stop requested…", "Finishing current work and building a partial GIF.")
+                self._set_status("Stop requested…", "Finishing ready frames and building a partial GIF.")
                 return
 
             self.stop_control["mode"] = "immediate"
@@ -11706,6 +12704,7 @@ class App(tk.Tk):
         opt.skip_water = bool(self.skip_water_var.get())
         opt.hillshade_mode = str(self.hillshade_var.get())
         opt.frame_label_mode = str(self.frame_label_mode_var.get())
+        opt.keep_frames = bool(self.keep_frames_var.get())
         # Target preset
         tgt = self.target_var.get()
         if tgt.strip().lower().startswith("custom"):
@@ -11811,10 +12810,10 @@ class App(tk.Tk):
         selected_cache_mode = self.cache_mode_var.get().strip().lower()
         timelapse_cache_mode = (
             selected_cache_mode
-            if selected_cache_mode in (CACHE_MODE_SURFACE, CACHE_MODE_ALL_BLOCKS)
+            if selected_cache_mode in (CACHE_MODE_SURFACE, CACHE_MODE_ALL_BLOCKS, CACHE_MODE_NONE)
             else CACHE_MODE_SURFACE
         )
-        self._log(f"Output cache mode: {timelapse_cache_mode} (required for timelapse rendering)", "timelapse")
+        self._log(f"Output cache mode: {timelapse_cache_mode}", "timelapse")
         
         self._log("Note: output cache mode can prebuild .wmtt4mc sidecar caches before rendering.", "timelapse")
         for snapshot in snapshots:
@@ -12174,6 +13173,12 @@ class App(tk.Tk):
                             self.frames_completed_var.set(f"Completed caches: {completed}")
                             self.frames_progress_var.set(f"Caches in progress: {in_progress}")
                             self.frames_total_var.set(f"Total cache jobs: {total}")
+                        elif payload.get("phase") == "pipeline":
+                            self.frames_completed_var.set(f"Completed frames: {completed}/{total}")
+                            self.frames_progress_var.set(
+                                f"Caches ready: {int(payload.get('caches_ready', 0))}/{total}"
+                            )
+                            self.frames_total_var.set(f"Work in progress: {in_progress}")
                         else:
                             self.frames_completed_var.set(f"Completed frames: {completed}")
                             self.frames_progress_var.set(f"Frames in progress: {in_progress}")

@@ -3,7 +3,7 @@
 ; Non-commercial use only.
 
 #define MyAppName "Timelapse Maps For Minecraft (TM4MC)"
-#define MyAppVersion "1.7.1"
+#define MyAppVersion "1.8.0"
 #define MyAppPublisher "pwnicholson"
 #define MyAppURL "https://github.com/pwnicholson/TM4MC"
 #define MyAppExeName "tm4mc.exe"

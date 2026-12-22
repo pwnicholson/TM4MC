@@ -3,17 +3,17 @@
 A backlog of ideas to revisit after core stability and correctness are solid.
 
 ## Problems to fix
-- Takes a long time to stop a job and close the app in the middle of a job
-- ETA is still unreliable or takes a long time to calculate.
-- Progress indicators don't show progress (go from 0% to 100% instantly)
+- Complete block recognition & `palette.json` overhaul using `PyMCTranslate` Java `26.2` + Bedrock `26.30` + Universal catalogs and all 62 official Mojang `MapColor` values.
+- Authentic hill shading modes:
+  - `none`: flat unshaded map colors.
+  - `normal`: authentic Minecraft in-game map shading + water-depth shading (using stored `top_y` and `dry_y`).
+  - `strong`: steeper multi-block drop contrast.
+- **Strip-processed hill shading (1,024-row strips):** process hill shading in horizontal strips of `1024` rows with a 1-row border overlap above/below (writing shaded `uint8` back into `rgb` in-place) to eliminate full-canvas `float32` allocations and drop peak per-frame RAM dramatically for 16 GB PCs. Once implemented, lower the RAM-aware frame-render cap threshold accordingly (~6 GB per concurrent frame).
+- Check remaining unknown blocks (`3` unknown block types reported in `unknown_blocks.json` on the End run; `34` reported on the Overworld sample run).
 
-## Palette / Rendering problems
-- Fix missing blocks and wrong-color issues by aligning with Minecraft in-game map color process as defined in the wiki (https://minecraft.wiki/w/Map_item_format)
-- Have default shading be based on wiki documented shading for in-game maps (https://minecraft.wiki/w/Map_item_format)
 
 ## Rendering speed & efficiency
 - For a cache refresh/create mode, have it check hashes of the world backup to make sure the world file hasn't changed, then skip that file for cache creation, moving on to look for files that have either updated (hashes don't match) or are new with no caches
-- Render in serial with max CPU capability when rendering from caches. Only run parallel scan/renders when working from original world backups (zips or folders) that are limited by amulet
 - Recovery from interrupted cache process
 - Option to Enable Progressive outputs: generate an animated GIF as soon as 2 frames exist, then update/overwrite the GIF each time a new frame completes (so partial results are viewable if a run is cancelled).
 
