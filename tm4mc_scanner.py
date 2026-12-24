@@ -419,3 +419,134 @@ def _scan_chunk_fallback(chunk: Any, y_min: int, y_max: int, include_segments: b
         "offsets": offsets, "seg_top": seg_top, "seg_bottom": seg_bottom,
         "seg_raw": seg_raw,
     }
+
+
+def _biome_name(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        name = value.strip().lower()
+        if ":" in name:
+            namespace, path = name.split(":", 1)
+            return f"{namespace}:{path}" if namespace and path else None
+        return f"minecraft:{name}" if name else None
+
+    namespace = getattr(value, "namespace", None)
+    base_name = getattr(value, "base_name", None)
+    if namespace and base_name:
+        return f"{str(namespace).lower()}:{str(base_name).lower()}"
+    for attribute in ("identifier", "name"):
+        candidate = getattr(value, attribute, None)
+        if isinstance(candidate, str):
+            name = _biome_name(candidate)
+            if name:
+                return name
+    text = str(value).strip().lower()
+    for token in text.replace("<", " ").replace(">", " ").split():
+        if ":" in token:
+            name = _biome_name(token.strip(",;()"))
+            if name:
+                return name
+    return None
+
+
+def extract_surface_biomes(chunk: Any, surface_y: np.ndarray) -> Optional[np.ndarray]:
+    """Return a 16x16 [z, x] array of biome names for a chunk, if supported."""
+    try:
+        raw_biomes = getattr(chunk, "biomes", None)
+        if raw_biomes is None:
+            return None
+        surface = np.asarray(surface_y)
+        if surface.shape != (16, 16):
+            return None
+
+        dimension = getattr(raw_biomes, "dimension", None)
+        if getattr(dimension, "name", None) == "ShapeNull":
+            return None
+        try:
+            biome_shape = tuple(raw_biomes.shape)
+            biomes = raw_biomes
+        except Exception:
+            biomes = np.asarray(raw_biomes)
+            if biomes.ndim == 0:
+                return None
+            biome_shape = biomes.shape
+
+        palette = getattr(chunk, "biome_palette", None)
+        if palette is None:
+            palette = getattr(raw_biomes, "palette", None)
+        palette_names = None
+        if palette is not None:
+            try:
+                palette_values = [palette[index] for index in range(len(palette))]
+            except Exception:
+                palette_values = list(palette)
+            palette_names = [_biome_name(value) for value in palette_values]
+
+        def name_at(value: Any) -> Optional[str]:
+            if isinstance(value, (str, np.str_)):
+                return _biome_name(str(value))
+            if not np.issubdtype(np.asarray(value).dtype, np.integer):
+                return None
+            index = int(value)
+            if palette_names is None or index < 0 or index >= len(palette_names):
+                return None
+            return palette_names[index]
+
+        if len(biome_shape) == 2 and biome_shape == (16, 16):
+            names = np.empty((16, 16), dtype=object)
+            for x in range(16):
+                for z in range(16):
+                    names[z, x] = name_at(biomes[x, z])
+            return names if any(value is not None for value in names.flat) else None
+
+        if len(biome_shape) == 2 and biome_shape == (4, 4):
+            quart_names = np.empty((4, 4), dtype=object)
+            for x in range(4):
+                for z in range(4):
+                    quart_names[z, x] = name_at(biomes[x, z])
+            if not any(value is not None for value in quart_names.flat):
+                return None
+            return np.repeat(np.repeat(quart_names, 4, axis=0), 4, axis=1)
+
+        if (
+            len(biome_shape) != 3
+            or biome_shape[0] != biome_shape[2]
+            or biome_shape[0] not in (4, 16)
+        ):
+            return None
+        xz_size, vertical_size, _ = biome_shape
+        quart_size = 4 if xz_size == 4 else 1
+        blocks = getattr(chunk, "blocks", None)
+        min_y = int(
+            getattr(chunk, "min_y", getattr(blocks, "min_y", 0))
+        )
+        sampled = np.empty((xz_size, xz_size), dtype=object)
+        for x in range(xz_size):
+            for z in range(xz_size):
+                lx = min(15, x * quart_size + (quart_size - 1) // 2)
+                lz = min(15, z * quart_size + (quart_size - 1) // 2)
+                world_y = int(surface[lz, lx])
+                if quart_size == 4:
+                    vertical_index = (
+                        world_y // 4
+                        if dimension is not None
+                        else (world_y - min_y) // 4
+                    )
+                else:
+                    vertical_index = world_y - min_y
+                if dimension is not None and quart_size == 4:
+                    start_y = getattr(raw_biomes, "start_y", None)
+                    stop_y = getattr(raw_biomes, "stop_y", None)
+                    if isinstance(start_y, (int, np.integer)):
+                        vertical_index = max(int(start_y), vertical_index)
+                    if isinstance(stop_y, (int, np.integer)):
+                        vertical_index = min(int(stop_y) - 1, vertical_index)
+                elif isinstance(vertical_size, (int, np.integer)):
+                    vertical_index = max(0, min(int(vertical_size) - 1, vertical_index))
+                sampled[z, x] = name_at(biomes[x, vertical_index, z])
+        if not any(value is not None for value in sampled.flat):
+            return None
+        if quart_size == 4:
+            sampled = np.repeat(np.repeat(sampled, 4, axis=0), 4, axis=1)
+        return sampled
+    except Exception:
+        return None

@@ -324,6 +324,8 @@ class CacheWriter:
         )
         self.conn.execute("CREATE INDEX idx_chunks_cz_cx ON chunks (cz, cx)")
         self._block_to_id: Dict[str, int] = {}
+        self._biome_to_id: Dict[str, int] = {}
+        self._biome_tables_created = False
         self._chunk_count = 0
 
         meta = dict(metadata)
@@ -356,6 +358,44 @@ class CacheWriter:
         self._chunk_count += 1
         if (self._chunk_count % 32) == 0:
             self.conn.commit()
+
+    def _ensure_biome_tables(self) -> None:
+        if self._biome_tables_created:
+            return
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS chunk_biomes (cx INTEGER NOT NULL, cz INTEGER NOT NULL, biome_payload BLOB NOT NULL, PRIMARY KEY (cx, cz))"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS biome_palette (id INTEGER PRIMARY KEY, name TEXT UNIQUE)"
+        )
+        self._biome_tables_created = True
+
+    def ensure_biome_id(self, name: str) -> int:
+        name = str(name)
+        existing = self._biome_to_id.get(name)
+        if existing is not None:
+            return existing
+        self._ensure_biome_tables()
+        self.conn.execute(
+            "INSERT OR IGNORE INTO biome_palette (name) VALUES (?)",
+            (name,),
+        )
+        row = self.conn.execute(
+            "SELECT id FROM biome_palette WHERE name = ?",
+            (name,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError(f"Could not assign cache biome ID for {name!r}")
+        biome_id = int(row[0])
+        self._biome_to_id[name] = biome_id
+        return biome_id
+
+    def write_chunk_biomes(self, cx: int, cz: int, biome_payload: bytes) -> None:
+        self._ensure_biome_tables()
+        self.conn.execute(
+            "INSERT OR REPLACE INTO chunk_biomes (cx, cz, biome_payload) VALUES (?, ?, ?)",
+            (int(cx), int(cz), sqlite3.Binary(biome_payload)),
+        )
 
     def finalize(self, extra_metadata: Optional[Dict[str, Any]] = None) -> None:
         meta = {
@@ -496,10 +536,112 @@ def iter_chunk_rows(cache_path: str, min_cx: Optional[int] = None, max_cx: Optio
         yield int(row[0]), int(row[1]), bytes(row[2]), bytes(row[3]) if row[3] is not None else None
 
 
+def read_chunk_biome_payload(cache_path: str, cx: int, cz: int) -> Optional[bytes]:
+    conn, tmp = open_cache_sqlite(cache_path)
+    try:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chunk_biomes'"
+        ).fetchone()
+        if table_exists is None:
+            return None
+        row = conn.execute(
+            "SELECT biome_payload FROM chunk_biomes WHERE cx = ? AND cz = ?",
+            (int(cx), int(cz)),
+        ).fetchone()
+        return bytes(row[0]) if row is not None else None
+    finally:
+        conn.close()
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+
+
+def iter_chunk_biome_rows(
+    cache_path: str,
+    min_cx: Optional[int] = None,
+    max_cx: Optional[int] = None,
+    min_cz: Optional[int] = None,
+    max_cz: Optional[int] = None,
+) -> Iterator[Tuple[int, int, bytes]]:
+    conn, tmp = open_cache_sqlite(cache_path)
+    try:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chunk_biomes'"
+        ).fetchone()
+        if table_exists is None:
+            rows = []
+        else:
+            clauses: List[str] = []
+            params: List[int] = []
+            for column, value, operator in (
+                ("cx", min_cx, ">="),
+                ("cx", max_cx, "<="),
+                ("cz", min_cz, ">="),
+                ("cz", max_cz, "<="),
+            ):
+                if value is not None:
+                    clauses.append(f"{column} {operator} ?")
+                    params.append(int(value))
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = conn.execute(
+                f"SELECT cx, cz, biome_payload FROM chunk_biomes{where} ORDER BY cz ASC, cx ASC",
+                params,
+            ).fetchall()
+    finally:
+        conn.close()
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+    for row in rows:
+        yield int(row[0]), int(row[1]), bytes(row[2])
+
+
+def read_biome_lookup(cache_path: str) -> Dict[int, str]:
+    conn, tmp = open_cache_sqlite(cache_path)
+    try:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'biome_palette'"
+        ).fetchone()
+        if table_exists is None:
+            return {}
+        rows = conn.execute("SELECT id, name FROM biome_palette ORDER BY id ASC").fetchall()
+        return {int(row[0]): str(row[1]) for row in rows}
+    finally:
+        conn.close()
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+
+
 _SURFACE_PAYLOAD_MAGIC = b"TMS1"
 _SURFACE_SHAPE = (16, 16)
 _SURFACE_ARRAY_BYTES = 16 * 16
 _SURFACE_PAYLOAD_SIZE = 4 + (16 * 16 * (4 + 4 + 2 + 2 + 1 + 1))
+_BIOME_PAYLOAD_MAGIC = b"TMB1"
+_BIOME_PAYLOAD_SIZE = 4 + (16 * 16 * 4)
+
+
+def encode_biome_payload(biome_ids: np.ndarray) -> bytes:
+    return _BIOME_PAYLOAD_MAGIC + np.ascontiguousarray(
+        biome_ids, dtype=np.dtype("<u4")
+    ).reshape(_SURFACE_SHAPE).tobytes()
+
+
+def decode_biome_payload(payload: bytes) -> np.ndarray:
+    if payload[:4] != _BIOME_PAYLOAD_MAGIC or len(payload) != _BIOME_PAYLOAD_SIZE:
+        raise ValueError(f"Invalid TMB1 biome payload size or header: got {len(payload)} bytes")
+    return np.frombuffer(
+        payload,
+        dtype=np.dtype("<u4"),
+        count=_SURFACE_ARRAY_BYTES,
+        offset=4,
+    ).reshape(_SURFACE_SHAPE).copy()
 
 
 def encode_surface_payload(top_id: np.ndarray, top_y: np.ndarray, top_found: np.ndarray, dry_id: np.ndarray, dry_y: np.ndarray, dry_found: np.ndarray) -> bytes:

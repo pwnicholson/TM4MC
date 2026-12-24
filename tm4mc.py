@@ -11,6 +11,7 @@ import traceback
 import threading
 import multiprocessing
 import json
+import csv
 import hashlib
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
@@ -71,21 +72,31 @@ from tm4mc_cache import (
     SnapshotInput,
     build_source_signature,
     decode_deep_payload,
+    decode_biome_payload,
     decode_surface_payload,
     discover_raw_snapshot_sources,
     discover_snapshot_inputs,
     discover_with_diagnostics,
     encode_deep_payload,
+    encode_biome_payload,
     encode_surface_payload,
     is_cache_file,
     is_world_folder,
     iter_chunk_rows,
+    iter_chunk_biome_rows,
     read_block_lookup,
+    read_biome_lookup,
     read_cache_header,
     sidecar_cache_path,
     snapshot_stem,
 )
-from tm4mc_scanner import scan_chunk_vectorized
+from tm4mc_scanner import extract_surface_biomes, scan_chunk_vectorized
+from tm4mc_shading import (
+    NON_SHADOW_BLOCK_SUBSTRINGS,
+    apply_altitude_tint_stripped,
+    apply_biome_tint,
+    apply_hillshade_stripped,
+)
 
 # === Palette stubs (prevent NameError) ===
 WOOD_MATERIAL_PALETTE = {}
@@ -504,6 +515,162 @@ def _pal_load_file(path: str) -> Tuple[Dict[str, Any], Dict[str, _PalRGB], set]:
     # Legacy flat mapping
     palette = _pal_normalize_obj(raw)
     return {"schema_version": 1, "rgb_overrides": raw}, palette, set()
+
+
+PALETTE_MODE_MAP = "Minecraft Maps"
+PALETTE_MODE_REALISTIC = "Realistic (Block Tops)"
+PALETTE_MODE_CUSTOM = "Custom (Palette Editor)"
+PALETTE_MODES = (
+    PALETTE_MODE_MAP,
+    PALETTE_MODE_REALISTIC,
+    PALETTE_MODE_CUSTOM,
+)
+
+
+def _normalize_palette_id(block_id: Any) -> str:
+    key = str(block_id).strip().lower().split("[", 1)[0]
+    if key.startswith("universal_minecraft:"):
+        key = "minecraft:" + key.split(":", 1)[1]
+    if key.startswith("minecraft_minecraft:"):
+        key = "minecraft:" + key.split(":", 1)[1]
+    if ":" not in key:
+        key = "minecraft:" + key
+    return key
+
+
+def _load_map_palette(log_cb=None) -> Dict[str, _PalRGB]:
+    path = os.path.join(_app_dir(), "palette_map.json")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+        if not isinstance(raw, dict) or not isinstance(raw.get("rgb_overrides"), dict):
+            raise ValueError("palette_map.json must contain an rgb_overrides object")
+        return {
+            _normalize_palette_id(key): rgb
+            for key, value in raw["rgb_overrides"].items()
+            if (rgb := _pal_parse_rgb(value)) is not None
+        }
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+        if log_cb is not None:
+            log_cb(f"Map palette: could not read {path}: {exc} (using built-in colors)")
+        return {}
+
+
+def _load_realistic_palette(log_cb=None) -> Dict[str, _PalRGB]:
+    path = os.path.join(_app_dir(), "java_texture_avg_palette.csv")
+    if not os.path.isfile(path):
+        if log_cb is not None:
+            log_cb(f"Realistic palette: {path} not found (using Minecraft Maps colors)")
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            if not reader.fieldnames:
+                raise ValueError("CSV has no header row")
+            fields = {
+                re.sub(r"[^a-z0-9]", "", field.lower()): field
+                for field in reader.fieldnames
+                if field
+            }
+            id_field = fields.get("texturename")
+            channel_fields = {channel: fields.get(channel) for channel in ("r", "g", "b")}
+            if id_field is None or any(value is None for value in channel_fields.values()):
+                raise ValueError(
+                    "CSV must provide texture_name, r, g, and b columns"
+                )
+
+            default_tints = {
+                **{
+                    f"minecraft:{name}": (145, 189, 89)
+                    for name in (
+                        "grass_block_top", "grass_block", "short_grass",
+                        "tall_grass", "fern", "large_fern", "sugar_cane",
+                    )
+                },
+                **{
+                    f"minecraft:{name}": (119, 171, 47)
+                    for name in (
+                        "oak_leaves", "jungle_leaves", "acacia_leaves",
+                        "dark_oak_leaves", "mangrove_leaves", "vine", "lily_pad",
+                    )
+                },
+                "minecraft:spruce_leaves": (97, 153, 97),
+                "minecraft:birch_leaves": (128, 167, 85),
+                **{
+                    f"minecraft:{name}": (63, 118, 228)
+                    for name in ("water", "water_still", "water_flow", "water_overlay")
+                },
+            }
+            palette: Dict[str, _PalRGB] = {}
+            for row in reader:
+                block_id = row.get(id_field)
+                if not block_id:
+                    continue
+                try:
+                    rgb = tuple(
+                        max(0, min(255, int(round(float(row[channel_fields[channel]])))))
+                        for channel in ("r", "g", "b")
+                    )
+                except (TypeError, ValueError):
+                    continue
+                key = _normalize_palette_id(block_id)
+                tint = default_tints.get(key)
+                if tint is not None:
+                    rgb = tuple(
+                        (channel * tint[index] + 127) // 255
+                        for index, channel in enumerate(rgb)
+                    )
+                palette[key] = rgb
+                if key.endswith("_top"):
+                    palette.setdefault(key[:-4], rgb)
+                else:
+                    palette.setdefault(key + "_top", rgb)
+            if "minecraft:grass_block_top" in palette:
+                palette["minecraft:grass_block"] = palette["minecraft:grass_block_top"]
+            if log_cb is not None:
+                log_cb(f"Realistic palette: loaded {len(palette)} block colors from {path}")
+            return palette
+    except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+        if log_cb is not None:
+            log_cb(f"Realistic palette: could not read {path}: {exc} (using Minecraft Maps colors)")
+        return {}
+
+
+def _resolve_palette_overrides(
+    palette_mode: str,
+    editor_palette: Optional[Dict[str, _PalRGB]] = None,
+    log_cb=None,
+) -> Dict[str, _PalRGB]:
+    mode = str(palette_mode or PALETTE_MODE_MAP)
+    if mode == PALETTE_MODE_MAP:
+        return _load_map_palette(log_cb)
+    if mode == PALETTE_MODE_REALISTIC:
+        map_palette = _load_map_palette(log_cb)
+        return {**map_palette, **_load_realistic_palette(log_cb)}
+    if mode == PALETTE_MODE_CUSTOM:
+        if editor_palette:
+            return {
+                _normalize_palette_id(key): rgb
+                for key, value in editor_palette.items()
+                if (rgb := _pal_parse_rgb(value)) is not None
+            }
+        path = os.path.join(_app_dir(), "palette.json")
+        if not os.path.isfile(path):
+            return {}
+        try:
+            _raw, palette, _transparent = _pal_load_file(path)
+            return {
+                _normalize_palette_id(key): rgb
+                for key, value in palette.items()
+                if (rgb := _pal_parse_rgb(value)) is not None
+            }
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+            if log_cb is not None:
+                log_cb(f"Custom palette: could not read {path}: {exc} (using built-in colors)")
+            return {}
+    raise ValueError(f"Unknown color palette selection: {mode!r}")
 
 
 def _pal_write_file(path: str, raw_obj: Dict[str, Any], palette: Dict[str, _PalRGB], transparent: set) -> None:
@@ -2809,6 +2976,7 @@ def _apply_explicit_palette_colors(palette: Dict[str, Tuple[int, int, int]]) -> 
 _apply_explicit_palette_colors(PALETTE)
 _apply_wiki_base_colors_to_palette(PALETTE)
 _apply_explicit_palette_colors(PALETTE)
+_BUILTIN_PALETTE = dict(PALETTE)
 # Always build palette lookup tables at module load to avoid NameError in subprocesses
 PALETTE_KEY_TO_IDX, PALETTE_COLOR_TABLE = build_palette_lookup(PALETTE)
 
@@ -3060,6 +3228,8 @@ class RenderOptions:
     y_max: int = 320
     skip_water: bool = False
     hillshade_mode: str = "normal"  # "none", "normal", "strong"
+    biome_tinting: bool = True
+    palette_mode: str = PALETTE_MODE_MAP
 
     target_preset: str = "1080p (1920x1080)"
     workers: int = 3
@@ -3086,9 +3256,6 @@ class RenderOptions:
     z_max: int = 0
     auto_crop_90: bool = False
 
-    # Palette editor override: if use_editor_palette is True, editor_palette
-    # is consulted first; blocks missing from it fall back to the default PALETTE.
-    use_editor_palette: bool = False
     editor_palette: Optional[Dict[str, Tuple[int, int, int]]] = None
 
 
@@ -3496,7 +3663,11 @@ def _extract_block_base_and_props(block) -> Tuple[str, Dict[str, str], str]:
     return base, props, raw
 
 
-def classify_block(block, extra_palette: Optional[Dict[str, Tuple[int, int, int]]] = None) -> Tuple[Tuple[int, int, int], str, bool, str]:
+def classify_block(
+    block,
+    extra_palette: Optional[Dict[str, Tuple[int, int, int]]] = None,
+    fallback_palette: Optional[Dict[str, Tuple[int, int, int]]] = None,
+) -> Tuple[Tuple[int, int, int], str, bool, str]:
     """
     Returns: (rgb, key_used, is_known, reason)
 
@@ -3512,6 +3683,14 @@ def classify_block(block, extra_palette: Optional[Dict[str, Tuple[int, int, int]
     # Always treat rails as known
     if "rail" in bid:
         return (160, 160, 160), report_key, True, "rail"
+
+    if extra_palette:
+        if palette_key in extra_palette and not _is_type_level_generic_id(palette_key):
+            reason = "generic_palette_fallback" if _is_type_level_generic_id(palette_key) else "palette_override"
+            return extra_palette[palette_key], report_key, True, reason
+        if bid in extra_palette and (palette_key == bid or not _is_type_level_generic_id(bid)):
+            if not _is_type_level_generic_id(bid):
+                return extra_palette[bid], report_key, True, "palette_override"
 
     wood_type = None
     for k in ("wood_type", "wood", "material", "leaves", "tree_type", "leaf_type", "log_type", "type"):
@@ -3566,21 +3745,22 @@ def classify_block(block, extra_palette: Optional[Dict[str, Tuple[int, int, int]
         if variant_key in VARIANT_PALETTE:
             return VARIANT_PALETTE[variant_key], variant_key, True, "variant"
 
-    # Direct palette hit (prefer canonical palette key that preserves wood/color variants)
-    # Check extra_palette (palette editor) first, then fall back to built-in PALETTE.
     if extra_palette:
         if palette_key in extra_palette:
-            reason = "generic_palette_fallback" if _is_type_level_generic_id(palette_key) else "editor_palette"
+            reason = "generic_palette_fallback" if _is_type_level_generic_id(palette_key) else "palette_override"
             return extra_palette[palette_key], report_key, True, reason
         if bid in extra_palette and (palette_key == bid or not _is_type_level_generic_id(bid)):
-            reason = "generic_palette_fallback" if _is_type_level_generic_id(bid) else "editor_palette"
+            reason = "generic_palette_fallback" if _is_type_level_generic_id(bid) else "palette_override"
             return extra_palette[bid], report_key, True, reason
-    if palette_key in PALETTE:
+
+    # Palette overrides have already been checked; use the selected fallback.
+    palette = fallback_palette if fallback_palette is not None else PALETTE
+    if palette_key in palette:
         reason = "generic_palette_fallback" if _is_type_level_generic_id(palette_key) else "palette"
-        return PALETTE[palette_key], report_key, True, reason
-    if bid in PALETTE and (palette_key == bid or not _is_type_level_generic_id(bid)):
+        return palette[palette_key], report_key, True, reason
+    if bid in palette and (palette_key == bid or not _is_type_level_generic_id(bid)):
         reason = "generic_palette_fallback" if _is_type_level_generic_id(bid) else "palette"
-        return PALETTE[bid], report_key, True, reason
+        return palette[bid], report_key, True, reason
 
     # Generic-ID fallback: resolve IDs like "minecraft:fence" or crop roots
     # using nearby palette family entries before dropping to gray unknown.
@@ -4871,7 +5051,7 @@ def _cache_scan_one_chunk(coord: Tuple[int, int]) -> Tuple[int, int, Optional[Di
         return cx, cz, None
     if chunk is None:
         return cx, cz, None
-    return cx, cz, scan_chunk_vectorized(
+    scanned = scan_chunk_vectorized(
         chunk,
         _cache_worker_y_min,
         _cache_worker_y_max,
@@ -4882,6 +5062,9 @@ def _cache_scan_one_chunk(coord: Tuple[int, int]) -> Tuple[int, int, Optional[Di
         TRANSPARENT_LIKE,
         WATER_LIKE,
     )
+    if scanned is not None:
+        scanned["biome_names"] = extract_surface_biomes(chunk, scanned["top_y"])
+    return cx, cz, scanned
 
 
 def build_snapshot_cache(
@@ -5076,6 +5259,18 @@ def build_snapshot_cache(
                     scanned["dry_found"],
                 )
                 writer.write_chunk(cx, cz, surface_payload, deep_payload)
+                biome_names = scanned.get("biome_names")
+                if biome_names is not None:
+                    biome_ids = np.zeros((16, 16), dtype=np.uint32)
+                    for biome_name in set(biome_names.flat):
+                        if biome_name:
+                            biome_ids[biome_names == biome_name] = writer.ensure_biome_id(
+                                str(biome_name)
+                            )
+                    if np.any(biome_ids):
+                        writer.write_chunk_biomes(
+                            cx, cz, encode_biome_payload(biome_ids)
+                        )
                 written_chunks += 1
                 _written_cxs.append(int(cx))
                 _written_czs.append(int(cz))
@@ -5120,6 +5315,10 @@ def build_snapshot_cache(
                         WATER_LIKE,
                         scan_stats=scan_stats,
                     ) if chunk is not None else None
+                    if scanned is not None:
+                        scanned["biome_names"] = extract_surface_biomes(
+                            chunk, scanned["top_y"]
+                        )
                     _process_scanned_chunk(cx, cz, scanned)
                 except Exception as exc:
                     if stop_on_bad_chunk_data:
@@ -5763,6 +5962,10 @@ def _merge_shard_cache_files(
 
     for shard_path in shard_paths:
         lookup = read_block_lookup(shard_path)
+        biome_lookup = read_biome_lookup(shard_path)
+        biome_payloads = {
+            (cx, cz): payload for cx, cz, payload in iter_chunk_biome_rows(shard_path)
+        }
         for cx, cz, surface_payload, deep_payload in iter_chunk_rows(shard_path):
             arrays = decode_surface_payload(surface_payload)
             remapped_top = np.zeros((16, 16), dtype=np.uint32)
@@ -5805,6 +6008,21 @@ def _merge_shard_cache_files(
                     remapped_ids,
                 )
             writer.write_chunk(cx, cz, remapped_surface, remapped_deep)
+            source_biome_payload = biome_payloads.get((cx, cz))
+            if source_biome_payload is not None:
+                source_biome_ids = decode_biome_payload(source_biome_payload)
+                remapped_biome_ids = np.zeros((16, 16), dtype=np.uint32)
+                for source_id in np.unique(source_biome_ids):
+                    source_index = int(source_id)
+                    biome_name = biome_lookup.get(source_index)
+                    if biome_name:
+                        remapped_biome_ids[source_biome_ids == source_index] = (
+                            writer.ensure_biome_id(biome_name)
+                        )
+                if np.any(remapped_biome_ids):
+                    writer.write_chunk_biomes(
+                        cx, cz, encode_biome_payload(remapped_biome_ids)
+                    )
             written_coords.append((int(cx), int(cz)))
 
     actual_bounds = None
@@ -5917,6 +6135,269 @@ def _surface_cache_max_top_y(cache_path: str, default_y: int) -> int:
     return int(max_seen if max_seen is not None else int(default_y))
 
 
+def _biome_tint_kind(block_id: str) -> int:
+    name = str(block_id).lower().split("[", 1)[0].split(":")[-1]
+    if "water" in name or name == "bubble_column":
+        return 3
+    if name in {
+        "grass_block", "grass_block_top", "grass_block_side", "grass_block_snow",
+        "grass", "short_grass", "tall_grass", "fern", "large_fern",
+    }:
+        return 1
+    if any(token in name for token in (
+        "leaves", "vine", "sapling", "azalea", "moss", "hanging_roots",
+        "seagrass", "kelp", "flowering_spore_blossom",
+    )):
+        return 2
+    return 0
+
+
+def _render_cache_band_task(
+    cache_path: str,
+    band_min_cz: int,
+    band_max_cz: int,
+    core_min_cz: int,
+    core_max_cz: int,
+    opt_dict: Dict[str, Any],
+    out_npy_path: str,
+) -> str:
+    """Render one cache band, retaining only its core rows after hill shading."""
+    header = opt_dict["cache_header"]
+    cache_mode = str(header.get("cache_mode", CACHE_MODE_SURFACE))
+    cached_y_min = int(header.get("y_min", opt_dict["y_min"]))
+    cached_y_max = int(header.get("y_max", opt_dict["y_max"]))
+    min_cx = int(opt_dict["min_cx"])
+    max_cx = int(opt_dict["max_cx"])
+    min_cz = int(opt_dict["min_cz"])
+    max_cz = int(opt_dict["max_cz"])
+    min_x = min_cx * 16
+    max_x = (max_cx + 1) * 16 - 1
+    min_z = min_cz * 16
+    max_z = (max_cz + 1) * 16 - 1
+    bpp = int(opt_dict["bpp"])
+    w_px = int(opt_dict["w_px"])
+    h_px = int(opt_dict["h_px"])
+    band_pixel_start = max(0, (int(band_min_cz) * 16 - min_z) // bpp)
+    band_pixel_end = min(
+        h_px,
+        ((int(band_max_cz) + 1) * 16 - min_z + bpp - 1) // bpp,
+    )
+    core_pixel_start = max(
+        0,
+        (int(core_min_cz) * 16 - min_z + bpp - 1) // bpp,
+    )
+    core_pixel_end = min(
+        h_px,
+        ((int(core_max_cz) + 1) * 16 - min_z + bpp - 1) // bpp,
+    )
+    band_height = max(0, band_pixel_end - band_pixel_start)
+    empty_y = (
+        cached_y_min if cache_mode == CACHE_MODE_ALL_BLOCKS else int(opt_dict["y_min"])
+    )
+    rgb = np.zeros((band_height, w_px, 3), dtype=np.uint8)
+    hmap = np.full((band_height, w_px), empty_y, dtype=np.int16)
+    dry_y_map = np.full((band_height, w_px), empty_y, dtype=np.int16)
+    water_mask = np.zeros((band_height, w_px), dtype=bool)
+    cast_shadow_mask = np.zeros((band_height, w_px), dtype=bool)
+    biome_ids_image = np.zeros((band_height, w_px), dtype=np.uint32)
+    tint_mask_image = np.zeros((band_height, w_px), dtype=np.uint8)
+    biome_tinting = bool(opt_dict.get("biome_tinting", True))
+
+    block_lookup = read_block_lookup(cache_path)
+    extra_palette = opt_dict.get("palette_overrides") or None
+    lut_rgb = np.zeros((len(block_lookup), 3), dtype=np.uint8)
+    lut_is_water = np.asarray(
+        ["water" in block.lower() or "bubble_column" in block.lower() for block in block_lookup],
+        dtype=bool,
+    )
+    lut_tint_mask = np.asarray(
+        [_biome_tint_kind(block) for block in block_lookup],
+        dtype=np.uint8,
+    )
+    lut_casts_shadow = np.asarray(
+        [
+            not any(tok in block.lower() for tok in NON_SHADOW_BLOCK_SUBSTRINGS)
+            for block in block_lookup
+        ],
+        dtype=bool,
+    )
+    lut_unknown_key: List[Optional[str]] = [None] * len(block_lookup)
+    for palette_index, raw_block in enumerate(block_lookup):
+        rgb_value, normalized_id, known, reason = classify_block(
+            raw_block, extra_palette, _BUILTIN_PALETTE
+        )
+        lut_rgb[palette_index] = rgb_value
+        if _reason_needs_real_palette_entry(reason, known):
+            lut_unknown_key[palette_index] = normalized_id
+
+    bpp = max(1, bpp)
+
+    def iter_sample_positions(base: int, size: int, min_axis: int) -> List[int]:
+        offset = (min_axis - base) % bpp
+        return [
+            value
+            for value in range(base + offset, base + size, bpp)
+            if min_axis <= value
+        ]
+
+    min_cx_filter = opt_dict["min_cx_filter"]
+    max_cx_filter = opt_dict["max_cx_filter"]
+    rows = iter_chunk_rows(
+        cache_path,
+        min_cx_filter,
+        max_cx_filter,
+        int(band_min_cz),
+        int(band_max_cz),
+    )
+    biome_lookup = read_biome_lookup(cache_path) if biome_tinting else {}
+    biome_payloads = (
+        {
+            (cx, cz): payload
+            for cx, cz, payload in iter_chunk_biome_rows(
+                cache_path,
+                min_cx_filter,
+                max_cx_filter,
+                int(band_min_cz),
+                int(band_max_cz),
+            )
+        }
+        if biome_tinting and biome_lookup else {}
+    )
+    colored_cols = 0
+    air_only_cols = 0
+    unknown_norm_counts: Counter = Counter()
+    for cx, cz, surface_payload, deep_payload in rows:
+        if cache_mode == CACHE_MODE_ALL_BLOCKS and deep_payload is not None:
+            arrays = _project_deep_chunk_arrays(
+                deep_payload, block_lookup, cached_y_min, cached_y_max
+            )
+        else:
+            arrays = decode_surface_payload(surface_payload)
+
+        if opt_dict["skip_water"]:
+            found_arr = arrays["dry_found"]
+            y_arr = arrays["dry_y"]
+            id_arr = arrays["dry_id"]
+        else:
+            found_arr = arrays["top_found"]
+            y_arr = arrays["top_y"]
+            id_arr = arrays["top_id"]
+
+        base_x = int(cx) * 16
+        base_z = int(cz) * 16
+        xs = iter_sample_positions(base_x, 16, min_x)
+        zs = iter_sample_positions(base_z, 16, min_z)
+        local_x = np.asarray([wx - base_x for wx in xs if wx <= max_x], dtype=np.intp)
+        image_x = np.asarray([(wx - min_x) // bpp for wx in xs if wx <= max_x], dtype=np.intp)
+        global_image_z = np.asarray([(wz - min_z) // bpp for wz in zs if wz <= max_z], dtype=np.intp)
+        local_z = global_image_z - band_pixel_start
+        local_z = local_z[(local_z >= 0) & (local_z < band_height)]
+        if not local_x.size or not local_z.size:
+            continue
+
+        sample = np.ix_(
+            np.asarray([wz - base_z for wz in zs if wz <= max_z], dtype=np.intp)[
+                (global_image_z - band_pixel_start >= 0)
+                & (global_image_z - band_pixel_start < band_height)
+            ],
+            local_x,
+        )
+        top_hits = found_arr[sample].astype(bool)
+        if not opt_dict["skip_water"]:
+            dry_hits = arrays["dry_found"][sample].astype(bool)
+            use_dry_fallback = ~top_hits & dry_hits
+            has_color = top_hits | use_dry_fallback
+        else:
+            has_color = top_hits
+
+        selected_ids = np.where(
+            top_hits,
+            id_arr[sample],
+            arrays["dry_id"][sample] if not opt_dict["skip_water"] else id_arr[sample],
+        ).astype(np.int64, copy=False)
+        core_rows = (
+            (local_z >= core_pixel_start - band_pixel_start)
+            & (local_z < core_pixel_end - band_pixel_start)
+        )[:, None]
+        core_has_color = has_color & core_rows
+        colored_cols += int(np.count_nonzero(core_has_color))
+        core_sample_count = int(np.count_nonzero(core_rows)) * has_color.shape[1]
+        air_only_cols += core_sample_count - int(np.count_nonzero(core_has_color))
+        if np.any(core_has_color):
+            chosen_ids = selected_ids[core_has_color]
+            ids, counts = np.unique(chosen_ids, return_counts=True)
+            for block_id, count in zip(ids, counts):
+                index = int(block_id)
+                if 0 <= index < len(lut_unknown_key) and lut_unknown_key[index]:
+                    unknown_norm_counts[lut_unknown_key[index]] += int(count)
+
+        selected_y = np.where(
+            top_hits,
+            y_arr[sample],
+            arrays["dry_y"][sample] if not opt_dict["skip_water"] else y_arr[sample],
+        )
+        valid_ids = (selected_ids >= 0) & (selected_ids < len(block_lookup))
+        lookup_ids = np.where(valid_ids, selected_ids, 0)
+        rgb_block = lut_rgb[lookup_ids]
+        target_idx = np.ix_(local_z, image_x)
+        rgb_target = rgb[target_idx]
+        rgb_target[has_color] = rgb_block[has_color]
+        rgb[target_idx] = rgb_target
+        h_target = hmap[target_idx]
+        h_target[has_color] = selected_y[has_color]
+        hmap[target_idx] = h_target
+        dry_target = dry_y_map[target_idx]
+        dry_selected = arrays["dry_y"][sample]
+        dry_target[has_color] = dry_selected[has_color]
+        dry_y_map[target_idx] = dry_target
+        water_target = water_mask[target_idx]
+        water_target |= top_hits & lut_is_water[lookup_ids]
+        water_mask[target_idx] = water_target
+        cast_target = cast_shadow_mask[target_idx]
+        cast_target[has_color] = lut_casts_shadow[lookup_ids][has_color]
+        cast_shadow_mask[target_idx] = cast_target
+        biome_payload = biome_payloads.get((int(cx), int(cz)))
+        if biome_payload is not None:
+            biome_sample = decode_biome_payload(biome_payload)[sample]
+            biome_target = biome_ids_image[target_idx]
+            biome_target[has_color] = biome_sample[has_color]
+            biome_ids_image[target_idx] = biome_target
+            tint_target = tint_mask_image[target_idx]
+            tint_target[has_color] = lut_tint_mask[lookup_ids][has_color]
+            tint_mask_image[target_idx] = tint_target
+
+    if biome_payloads:
+        apply_biome_tint(
+            rgb,
+            biome_ids_image,
+            biome_lookup,
+            tint_mask_image,
+        )
+    if opt_dict["hillshade_mode"] != "none":
+        apply_hillshade_stripped(
+            rgb,
+            hmap,
+            opt_dict["hillshade_mode"],
+            dry_y=dry_y_map,
+            water_mask=water_mask,
+            cast_shadow_mask=cast_shadow_mask,
+            row_offset=band_pixel_start,
+        )
+        if opt_dict["hillshade_mode"] == "strong":
+            apply_altitude_tint_stripped(rgb, hmap, opt_dict["dimension"])
+
+    core_rgb = rgb[
+        core_pixel_start - band_pixel_start : core_pixel_end - band_pixel_start
+    ].copy()
+    np.save(out_npy_path, core_rgb)
+    return {
+        "out_npy_path": out_npy_path,
+        "unknown_norm_counts": dict(unknown_norm_counts),
+        "colored_cols": colored_cols,
+        "air_only_cols": air_only_cols,
+    }
+
+
 def render_cached_world_map(
     cache_path: str,
     out_png: str,
@@ -5989,12 +6470,36 @@ def render_cached_world_map(
     rgb = np.zeros((h_px, w_px, 3), dtype=np.uint8)
     empty_y = int(cached_y_min) if cache_mode == CACHE_MODE_ALL_BLOCKS else int(opt.y_min)
     hmap = np.full((h_px, w_px), empty_y, dtype=np.int16)
+    dry_y_map = np.full((h_px, w_px), empty_y, dtype=np.int16)
+    water_mask = np.zeros((h_px, w_px), dtype=bool)
+    cast_shadow_mask = np.zeros((h_px, w_px), dtype=bool)
+    biome_ids_image = np.zeros((h_px, w_px), dtype=np.uint32)
+    tint_mask_image = np.zeros((h_px, w_px), dtype=np.uint8)
     block_lookup = read_block_lookup(cache_path)
-    extra_palette = opt.editor_palette if opt.use_editor_palette else None
+    extra_palette = _resolve_palette_overrides(
+        opt.palette_mode, opt.editor_palette, log_cb
+    )
     lut_rgb = np.zeros((len(block_lookup), 3), dtype=np.uint8)
+    lut_is_water = np.asarray(
+        ["water" in block.lower() or "bubble_column" in block.lower() for block in block_lookup],
+        dtype=bool,
+    )
+    lut_tint_mask = np.asarray(
+        [_biome_tint_kind(block) for block in block_lookup],
+        dtype=np.uint8,
+    )
+    lut_casts_shadow = np.asarray(
+        [
+            not any(tok in block.lower() for tok in NON_SHADOW_BLOCK_SUBSTRINGS)
+            for block in block_lookup
+        ],
+        dtype=bool,
+    )
     lut_unknown_key: List[Optional[str]] = [None] * len(block_lookup)
     for palette_index, raw_block in enumerate(block_lookup):
-        rgb_value, normalized_id, known, reason = classify_block(raw_block, extra_palette)
+        rgb_value, normalized_id, known, reason = classify_block(
+            raw_block, extra_palette, _BUILTIN_PALETTE
+        )
         lut_rgb[palette_index] = rgb_value
         if _reason_needs_real_palette_entry(reason, known):
             lut_unknown_key[palette_index] = normalized_id
@@ -6004,6 +6509,20 @@ def render_cached_world_map(
     chunks_rendered = 0
     chunks_total = len(rows)
     unknown_norm_counts: Counter = Counter()
+    biome_lookup = read_biome_lookup(cache_path) if opt.biome_tinting else {}
+    biome_payloads = (
+        {
+            (biome_cx, biome_cz): payload
+            for biome_cx, biome_cz, payload in iter_chunk_biome_rows(
+                cache_path,
+                min_cx_filter,
+                max_cx_filter,
+                min_cz_filter,
+                max_cz_filter,
+            )
+        }
+        if opt.biome_tinting and biome_lookup else {}
+    )
 
     def iter_sample_positions(base: int, size: int, min_axis: int) -> List[int]:
         offset = (min_axis - base) % bpp
@@ -6074,6 +6593,25 @@ def render_cached_world_map(
         h_target = hmap[target_idx]
         h_target[has_color] = selected_y[has_color]
         hmap[target_idx] = h_target
+        dry_target = dry_y_map[target_idx]
+        dry_selected = arrays["dry_y"][sample]
+        dry_target[has_color] = dry_selected[has_color]
+        dry_y_map[target_idx] = dry_target
+        water_target = water_mask[target_idx]
+        water_target |= top_hits & lut_is_water[lookup_ids]
+        water_mask[target_idx] = water_target
+        cast_target = cast_shadow_mask[target_idx]
+        cast_target[has_color] = lut_casts_shadow[lookup_ids][has_color]
+        cast_shadow_mask[target_idx] = cast_target
+        biome_payload = biome_payloads.get((int(cx), int(cz)))
+        if biome_payload is not None:
+            biome_sample = decode_biome_payload(biome_payload)[sample]
+            biome_target = biome_ids_image[target_idx]
+            biome_target[has_color] = biome_sample[has_color]
+            biome_ids_image[target_idx] = biome_target
+            tint_target = tint_mask_image[target_idx]
+            tint_target[has_color] = lut_tint_mask[lookup_ids][has_color]
+            tint_mask_image[target_idx] = tint_target
         colored_cols += int(np.count_nonzero(has_color))
         air_only_cols += int(has_color.size - np.count_nonzero(has_color))
 
@@ -6091,11 +6629,25 @@ def render_cached_world_map(
         if progress_cb is not None:
             progress_cb(idx, chunks_total, idx / max(1, chunks_total))
 
+    if biome_payloads:
+        apply_biome_tint(
+            rgb,
+            biome_ids_image,
+            biome_lookup,
+            tint_mask_image,
+        )
+
     if opt.hillshade_mode != "none":
-        shade = compute_hillshade(hmap, opt.hillshade_mode)
-        altitude = compute_altitude_tint(hmap, opt.hillshade_mode, opt.dimension)
-        rgb_f = rgb.astype(np.float32) * shade[..., None] * altitude
-        rgb = np.clip(rgb_f, 0, 255).astype(np.uint8)
+        apply_hillshade_stripped(
+            rgb,
+            hmap,
+            opt.hillshade_mode,
+            dry_y=dry_y_map,
+            water_mask=water_mask,
+            cast_shadow_mask=cast_shadow_mask,
+        )
+        if opt.hillshade_mode == "strong":
+            apply_altitude_tint_stripped(rgb, hmap, opt.dimension)
 
     unknown_cols = sum(unknown_norm_counts.values())
     if log_cb is not None:
@@ -6467,6 +7019,20 @@ def render_world_map(
 
 
             from worker_fn_module import worker_fn, iter_sample_positions
+            selected_palette = _resolve_palette_overrides(
+                opt.palette_mode, opt.editor_palette, log_cb
+            )
+            selected_rgb_map = dict(_BUILTIN_PALETTE)
+            selected_rgb_map.update(selected_palette)
+            selected_key_to_idx, selected_color_table = build_palette_lookup(
+                selected_rgb_map
+            )
+
+            def classify_selected_block(block, _extra_palette=None):
+                return classify_block(
+                    block, selected_palette or None, _BUILTIN_PALETTE
+                )
+
             # Shared counter for debug raw ids (aggregated from workers)
             world_raw_counts: Counter = Counter()
     
@@ -6483,13 +7049,13 @@ def render_world_map(
                         debug_enabled, render_start, DEBUG_FORCE_FIRST_WRITE_AFTER_SEC,
                         maybe_write_debug_snapshot, progress_cb, progress_lock, progress_state, chunks_total,
                         counters_lock, shared_counters,
-                        PALETTE_KEY_TO_IDX, PALETTE_COLOR_TABLE,
+                        selected_key_to_idx, selected_color_table,
                         chunks_rendered, chunks_skipped, colored_cols, air_only_cols, unknown_cols,
                         unknown_norm_counts, unknown_raw_counts, exact_key_miss_counts, base_id_miss_counts,
                         world_block_getter,
                         find_top_block_in_column,
                         iter_sample_positions,
-                        classify_block,
+                        classify_selected_block,
                         world_raw_counts,
                     )
                     for i, part in enumerate(parts)
@@ -6517,10 +7083,9 @@ def render_world_map(
                 log_cb(f"[RAW] Column scan results: colored={colored_cols} air_only={air_only_cols} unknown_colored={unknown_cols}")
 
             if opt.hillshade_mode != "none":
-                shade = compute_hillshade(hmap, opt.hillshade_mode)
-                altitude = compute_altitude_tint(hmap, opt.hillshade_mode, opt.dimension)
-                rgb_f = rgb.astype(np.float32) * shade[..., None] * altitude
-                rgb = np.clip(rgb_f, 0, 255).astype(np.uint8)
+                apply_hillshade_stripped(rgb, hmap, opt.hillshade_mode)
+                if opt.hillshade_mode == "strong":
+                    apply_altitude_tint_stripped(rgb, hmap, opt.dimension)
     
             img = Image.fromarray(rgb, mode="RGB")
             img = fit_to_target(img, target)
@@ -6636,6 +7201,9 @@ def render_one_chunk_png(
 
         rgb = np.zeros((16, 16, 3), dtype=np.uint8)
         hmap = np.full((16, 16), opt.y_min, dtype=np.int16)
+        debug_palette = _resolve_palette_overrides(
+            opt.palette_mode, opt.editor_palette, log_cb
+        )
 
         samples_set = set()
         max_samples = 150
@@ -6653,9 +7221,10 @@ def render_one_chunk_png(
                 )
 
                 if found:
-                    _ep = opt.editor_palette if opt.use_editor_palette else None
                     raw_id_counts[str(raw_id)] += 1
-                    rgb_px, norm_id, is_known, reason = classify_block(raw_id, _ep)
+                    rgb_px, norm_id, is_known, reason = classify_block(
+                        raw_id, debug_palette or None, _BUILTIN_PALETTE
+                    )
                     colored_cols += 1
                     rgb[lz, lx, :] = rgb_px
                     hmap[lz, lx] = top_y
@@ -6686,10 +7255,9 @@ def render_one_chunk_png(
                 pass
 
         if opt.hillshade_mode != "none":
-            shade = compute_hillshade(hmap, opt.hillshade_mode)
-            altitude = compute_altitude_tint(hmap, opt.hillshade_mode, opt.dimension)
-            rgb_f = rgb.astype(np.float32) * shade[..., None] * altitude
-            rgb = np.clip(rgb_f, 0, 255).astype(np.uint8)
+            apply_hillshade_stripped(rgb, hmap, opt.hillshade_mode)
+            if opt.hillshade_mode == "strong":
+                apply_altitude_tint_stripped(rgb, hmap, opt.dimension)
 
         img = Image.fromarray(rgb, mode="RGB").resize((16 * debug_scale, 16 * debug_scale), resample=Image.NEAREST)
         img.save(out_png)
@@ -8196,6 +8764,9 @@ def worker_run(snapshots: List[SnapshotInput],
         pending_zips_queue: deque = deque(ready_render_queue)
         pending_shard_tasks: deque = deque()
         cache_futures.clear()
+        cache_band_futures: Dict[Any, Dict[str, Any]] = {}
+        cache_band_frames: Dict[int, Dict[str, Any]] = {}
+        cache_band_contexts: Dict[str, Optional[Dict[str, Any]]] = {}
         cache_jobs_active: Dict[int, Dict[str, Any]] = {}
         shard_tmpdirs: List[str] = []
         cache_job_count = len(pending_cache_queue)
@@ -8361,6 +8932,345 @@ def worker_run(snapshots: List[SnapshotInput],
             def _can_submit_snapshot(snapshot: SnapshotInput) -> bool:
                 return True
 
+            def _cache_band_render_context(snapshot: SnapshotInput) -> Optional[Dict[str, Any]]:
+                cached_context = cache_band_contexts.get(snapshot.path)
+                if cached_context is not None:
+                    return cached_context
+                if snapshot.path in cache_band_contexts:
+                    return None
+                if (
+                    not is_cache_file(snapshot.path)
+                    or _source_label(snapshot) != "cache"
+                    or bool(getattr(opt, "debug_raw_ids", False))
+                ):
+                    cache_band_contexts[snapshot.path] = None
+                    return None
+
+                try:
+                    header = read_cache_header(snapshot.path)
+                    cache_mode = str(header.get("cache_mode", CACHE_MODE_SURFACE))
+                    cache_dimension = str(header.get("dimension", opt.dimension))
+                    cached_y_max = int(header.get("y_max", opt.y_max))
+                    if (
+                        cache_dimension != opt.dimension
+                        or (
+                            cache_mode == CACHE_MODE_SURFACE
+                            and int(opt.y_max) < cached_y_max
+                        )
+                    ):
+                        cache_band_contexts[snapshot.path] = None
+                        return None
+
+                    min_cx_filter = max_cx_filter = min_cz_filter = max_cz_filter = None
+                    if opt.limit_enabled:
+                        x1 = int(min(opt.x_min, opt.x_max))
+                        x2 = int(max(opt.x_min, opt.x_max))
+                        z1 = int(min(opt.z_min, opt.z_max))
+                        z2 = int(max(opt.z_min, opt.z_max))
+                        min_cx_filter = x1 // 16 if x1 >= 0 else -((-x1 - 1) // 16) - 1
+                        max_cx_filter = x2 // 16 if x2 >= 0 else -((-x2 - 1) // 16) - 1
+                        min_cz_filter = z1 // 16 if z1 >= 0 else -((-z1 - 1) // 16) - 1
+                        max_cz_filter = z2 // 16 if z2 >= 0 else -((-z2 - 1) // 16) - 1
+
+                    chunk_count = 0
+                    min_cx = max_cx = min_cz = max_cz = None
+                    for cx, cz, _surface_payload, _deep_payload in iter_chunk_rows(
+                        snapshot.path,
+                        min_cx_filter,
+                        max_cx_filter,
+                        min_cz_filter,
+                        max_cz_filter,
+                    ):
+                        cx = int(cx)
+                        cz = int(cz)
+                        chunk_count += 1
+                        min_cx = cx if min_cx is None else min(min_cx, cx)
+                        max_cx = cx if max_cx is None else max(max_cx, cx)
+                        min_cz = cz if min_cz is None else min(min_cz, cz)
+                        max_cz = cz if max_cz is None else max(max_cz, cz)
+
+                    if chunk_count < 64 or min_cz is None or max_cz <= min_cz:
+                        cache_band_contexts[snapshot.path] = None
+                        return None
+
+                    min_x = min_cx * 16
+                    max_x = (max_cx + 1) * 16 - 1
+                    min_z = min_cz * 16
+                    max_z = (max_cz + 1) * 16 - 1
+                    width_blocks = max_x - min_x + 1
+                    height_blocks = max_z - min_z + 1
+                    target = parse_target_preset(opt.target_preset)
+                    bpp = compute_blocks_per_pixel(width_blocks, height_blocks, target)
+                    w_px = int(np.ceil(width_blocks / bpp))
+                    h_px = int(np.ceil(height_blocks / bpp))
+                    _validate_render_canvas_size(
+                        w_px=w_px,
+                        h_px=h_px,
+                        min_x=min_x,
+                        max_x=max_x,
+                        min_z=min_z,
+                        max_z=max_z,
+                        bpp=bpp,
+                        source_label="cache",
+                    )
+                    context = {
+                        "snapshot": snapshot,
+                        "chunk_count": chunk_count,
+                        "min_cx": min_cx,
+                        "max_cx": max_cx,
+                        "min_cz": min_cz,
+                        "max_cz": max_cz,
+                        "min_x": min_x,
+                        "max_x": max_x,
+                        "min_z": min_z,
+                        "max_z": max_z,
+                        "bpp": bpp,
+                        "w_px": w_px,
+                        "h_px": h_px,
+                        "target": target,
+                        "opt_dict": {
+                            "cache_header": header,
+                            "min_cx": min_cx,
+                            "max_cx": max_cx,
+                            "min_cz": min_cz,
+                            "max_cz": max_cz,
+                            "min_cx_filter": min_cx_filter,
+                            "max_cx_filter": max_cx_filter,
+                            "bpp": bpp,
+                            "w_px": w_px,
+                            "h_px": h_px,
+                            "y_min": int(opt.y_min),
+                            "y_max": int(opt.y_max),
+                            "dimension": str(opt.dimension),
+                            "skip_water": bool(opt.skip_water),
+                            "hillshade_mode": str(opt.hillshade_mode),
+                            "palette_overrides": _resolve_palette_overrides(
+                                opt.palette_mode, opt.editor_palette, log
+                            ),
+                            "biome_tinting": bool(opt.biome_tinting),
+                        },
+                    }
+                    cache_band_contexts[snapshot.path] = context
+                    return context
+                except Exception as exc:
+                    log(
+                        f"[CACHE BAND] Could not prepare band metadata for "
+                        f"{snapshot.display_name}; using normal frame rendering: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    cache_band_contexts[snapshot.path] = None
+                    return None
+
+            def _submit_cache_bands(
+                snapshot: SnapshotInput,
+                zip_i: int,
+                context: Dict[str, Any],
+                band_count: int,
+            ) -> None:
+                min_cz = int(context["min_cz"])
+                max_cz = int(context["max_cz"])
+                row_count = max_cz - min_cz + 1
+                band_count = min(int(band_count), row_count)
+                frame_no = frame_no_by_path.get(snapshot.path, zip_i)
+                frame_png = frame_png_by_path.get(
+                    snapshot.path,
+                    os.path.join(frames_dir, f"frame_{zip_i:04d}.png"),
+                )
+                state = {
+                    "snapshot": snapshot,
+                    "zip_i": zip_i,
+                    "frame_no": frame_no,
+                    "frame_png": frame_png,
+                    "context": context,
+                    "remaining": band_count,
+                    "outputs": [None] * band_count,
+                    "error": None,
+                    "unknown_norm_counts": Counter(),
+                    "colored_cols": 0,
+                    "air_only_cols": 0,
+                    "start_time": time.time(),
+                }
+                render_chunk_state.setdefault(
+                    snapshot.path,
+                    [0.0, float(current_estimates.get(snapshot.path, 5000)), 0.0],
+                )
+                cache_band_frames[zip_i] = state
+                for band_i in range(band_count):
+                    core_min_cz = min_cz + row_count * band_i // band_count
+                    core_max_cz = min_cz + row_count * (band_i + 1) // band_count - 1
+                    band_min_cz = max(min_cz, core_min_cz - 1)
+                    band_max_cz = min(max_cz, core_max_cz + 1)
+                    out_npy_path = os.path.join(
+                        run_dir, f"cache_band_{zip_i:03d}_{band_i:02d}.npy"
+                    )
+                    future = frame_executor.submit(
+                        _render_cache_band_task,
+                        snapshot.path,
+                        band_min_cz,
+                        band_max_cz,
+                        core_min_cz,
+                        core_max_cz,
+                        context["opt_dict"],
+                        out_npy_path,
+                    )
+                    submitted_futures.append(future)
+                    cache_band_futures[future] = {
+                        "zip_i": zip_i,
+                        "band_i": band_i,
+                        "out_npy_path": out_npy_path,
+                    }
+                log(
+                    f"[CACHE BAND DISPATCH] frame={zip_i:03d} "
+                    f"bands={band_count} chunk_rows={context['chunk_count']}"
+                )
+
+            def _handle_cache_band_completion(future: Any) -> None:
+                nonlocal completed_chunks_rendered_only, last_error_reason
+                nonlocal repeated_error_count, last_completion_t, repeated_error_abort
+                nonlocal stop_cache_starts
+                band_info = cache_band_futures.pop(future)
+                state = cache_band_frames[band_info["zip_i"]]
+                try:
+                    result = future.result()
+                    state["outputs"][band_info["band_i"]] = result["out_npy_path"]
+                    state["unknown_norm_counts"].update(
+                        result["unknown_norm_counts"]
+                    )
+                    state["colored_cols"] += int(result["colored_cols"])
+                    state["air_only_cols"] += int(result["air_only_cols"])
+                except Exception as exc:
+                    state["error"] = (
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                state["remaining"] -= 1
+                if state["remaining"] > 0:
+                    return
+
+                cache_band_frames.pop(state["zip_i"], None)
+                last_completion_t = time.time()
+                snapshot = state["snapshot"]
+                zip_i = int(state["zip_i"])
+                name = snapshot.display_name
+                context = state["context"]
+                paths = [
+                    path
+                    for path in state["outputs"]
+                    if path is not None
+                ]
+                try:
+                    if state["error"]:
+                        raise RuntimeError(state["error"])
+                    band_arrays = [
+                        np.load(path, allow_pickle=False)
+                        for path in state["outputs"]
+                    ]
+                    rgb = np.concatenate(band_arrays, axis=0)
+                    if rgb.shape != (context["h_px"], context["w_px"], 3):
+                        raise ValueError(
+                            "Cache-band output dimensions did not match the render canvas."
+                        )
+                    img = Image.fromarray(rgb, mode="RGB")
+                    img = fit_to_target(img, context["target"])
+                    img_w, img_h = img.size
+                    _atomic_save_png(img, state["frame_png"], log=log)
+                    unknown_cols = sum(state["unknown_norm_counts"].values())
+                    log(
+                        f"[CACHE] Column scan results: "
+                        f"colored={state['colored_cols']} "
+                        f"air_only={state['air_only_cols']} "
+                        f"unknown_colored={unknown_cols}"
+                    )
+                    if state["unknown_norm_counts"]:
+                        unknown_json_path = (
+                            os.path.splitext(state["frame_png"])[0] + "_unknowns.json"
+                        )
+                        _write_frame_unknowns_json(
+                            unknown_json_path,
+                            state["unknown_norm_counts"],
+                        )
+                    bounds = (
+                        context["min_x"],
+                        context["max_x"],
+                        context["min_z"],
+                        context["max_z"],
+                        context["chunk_count"],
+                        0,
+                        0,
+                        0,
+                        context["bpp"],
+                        img_w,
+                        img_h,
+                    )
+                    rendered_frames.append(
+                        (state["frame_no"], state["frame_png"], bounds)
+                    )
+                    frame_done_zips.add(zip_i)
+                    actual_chunks = int(context["chunk_count"])
+                    snapshot_known_chunks[snapshot.path] = actual_chunks
+                    render_chunk_state[snapshot.path] = [
+                        float(actual_chunks),
+                        float(actual_chunks),
+                        time.time(),
+                    ]
+                    completed_chunks_rendered_only += actual_chunks
+                    frame_completion_history.append((time.time(), actual_chunks))
+                    elapsed = max(0.0, time.time() - float(state["start_time"]))
+                    zip_times.append(elapsed)
+                    cache_zip_times.append(elapsed)
+                    last_error_reason = ""
+                    repeated_error_count = 0
+                    last_completion_t = time.time()
+                    log(
+                        f"[FRAME DONE] #{zip_i:03d}/{total_zips:03d} "
+                        f"{name} in {elapsed:.1f}s (cache bands)"
+                    )
+                except Exception as exc:
+                    reason = f"Cache-band render failed: {type(exc).__name__}: {exc}"
+                    frame_done_zips.add(zip_i)
+                    render_chunk_state[snapshot.path][0] = render_chunk_state[snapshot.path][1]
+                    if _is_memory_render_failure(reason):
+                        memory_retry_queue.append((snapshot, zip_i, "cache"))
+                        log(f"[FRAME MEMORY RETRY QUEUED] {name}: {reason}")
+                    else:
+                        skipped.append((name, reason, ""))
+                        log(f"[FRAME FAILED] {name}: {reason}")
+                        if not rendered_frames:
+                            if reason == last_error_reason:
+                                repeated_error_count += 1
+                            else:
+                                last_error_reason = reason
+                                repeated_error_count = 1
+                            if repeated_error_count >= 8:
+                                repeated_error_abort = True
+                                log(
+                                    "Aborting early: repeated identical frame failures "
+                                    "detected before any successful frame."
+                                )
+                                status(
+                                    "Aborted early due to repeated identical frame failures.",
+                                    reason,
+                                )
+                                cancel_event.set()
+                                pending_zips_queue.clear()
+                                pending_cache_queue.clear()
+                                pending_shard_tasks.clear()
+                                stop_cache_starts = True
+                                try:
+                                    Path(cache_cancel_path).touch()
+                                except OSError:
+                                    pass
+                finally:
+                    for path in paths:
+                        try:
+                            os.remove(path)
+                        except FileNotFoundError:
+                            pass
+                        except OSError as cleanup_exc:
+                            log(
+                                f"[CACHE BAND] Could not remove temporary band file "
+                                f"{path}: {type(cleanup_exc).__name__}: {cleanup_exc}"
+                            )
+
             def _submit_cache_task(job: Dict[str, Any], shard_index: Optional[int] = None) -> None:
                 plan = job.get("shard_plan")
                 shard = plan["shards"][shard_index] if plan and shard_index is not None else None
@@ -8435,7 +9345,11 @@ def worker_run(snapshots: List[SnapshotInput],
 
             def _try_submit_more() -> None:
                 """Prioritize ready frames, then active shard work, then new cache jobs."""
-                while len(submitted_futures) + len(cache_futures) < max_concurrency:
+                idle_slots = max(
+                    0,
+                    max_concurrency - len(submitted_futures) - len(cache_futures),
+                )
+                while idle_slots > 0:
                     active_frames, _raw_active = _inflight_counts()
                     available_ram_gb = 3.0
                     if has_psutil:
@@ -8448,28 +9362,74 @@ def worker_run(snapshots: List[SnapshotInput],
                             )
                     max_frame_renders = max(
                         1,
-                        min(current_concurrency, int(available_ram_gb / 12.0)),
+                        min(current_concurrency, int(available_ram_gb / 6.0)),
                     )
                     if (
                         pending_zips_queue
                         and active_frames < current_concurrency
                         and active_frames < max_frame_renders
                     ):
-                        snapshot, zip_i = pending_zips_queue.popleft()
+                        snapshot, zip_i = pending_zips_queue[0]
                         if _can_submit_snapshot(snapshot):
+                            if len(pending_zips_queue) < idle_slots and idle_slots >= 2 and available_ram_gb >= 6.0:
+                                band_context = _cache_band_render_context(snapshot)
+                                if band_context is not None:
+                                    band_count = max(2, min(6, idle_slots))
+                                    band_count = min(
+                                        band_count,
+                                        max(2, int(available_ram_gb // 3.0)),
+                                    )
+                                    if band_count <= (
+                                        int(band_context["max_cz"])
+                                        - int(band_context["min_cz"])
+                                        + 1
+                                    ):
+                                        pending_zips_queue.popleft()
+                                        _submit_cache_bands(
+                                            snapshot,
+                                            zip_i,
+                                            band_context,
+                                            band_count,
+                                        )
+                                        idle_slots = max(
+                                            0,
+                                            max_concurrency
+                                            - len(submitted_futures)
+                                            - len(cache_futures),
+                                        )
+                                        continue
+                            pending_zips_queue.popleft()
                             submitted_futures.append(submit_frame(snapshot, zip_i))
                             log(
                                 f"[POOL DISPATCH] frame={zip_i:03d} dispatched "
                                 f"active={_inflight_counts()[0]} target={current_concurrency}"
                             )
+                            idle_slots = max(
+                                0,
+                                max_concurrency
+                                - len(submitted_futures)
+                                - len(cache_futures),
+                            )
                             continue
-                        pending_zips_queue.append((snapshot, zip_i))
+                        pending_zips_queue.rotate(-1)
                     if pending_shard_tasks:
                         job, shard_index = pending_shard_tasks.popleft()
                         _submit_cache_task(job, shard_index)
+                        idle_slots = max(
+                            0,
+                            max_concurrency
+                            - len(submitted_futures)
+                            - len(cache_futures),
+                        )
                         continue
                     if pending_cache_queue and not stop_cache_starts:
                         _prepare_cache_job(pending_cache_queue.popleft())
+                        idle_slots = max(
+                            0,
+                            max_concurrency
+                            - len(submitted_futures)
+                            - len(cache_futures),
+                        )
                         continue
                     break
 
@@ -8724,6 +9684,10 @@ def worker_run(snapshots: List[SnapshotInput],
                         raise TimeoutError
                     completed_future = next(as_completed(submitted_futures, timeout=0.5))
                     submitted_futures.remove(completed_future)
+                    if completed_future in cache_band_futures:
+                        _handle_cache_band_completion(completed_future)
+                        _try_submit_more()
+                        continue
                     try:
                         success, bounds, name, error_reason, error_log_path = completed_future.result()
                         last_completion_t = time.time()
@@ -8829,7 +9793,8 @@ def worker_run(snapshots: List[SnapshotInput],
                     "Rendering timelapse...",
                     f"Completed frames: {finished_count}/{total_zips} | "
                     f"Caches ready: {caches_ready_count}/{total_zips} | "
-                    f"{in_flight + len(cache_futures)} in-flight | {pending} queued",
+                    f"{in_flight + len(cache_futures) + len(cache_band_futures)} "
+                    f"in-flight | {pending} queued",
                 )
                 _send_progress_eta_update(in_flight, pending, finished_count)
                 if repeated_error_abort:
@@ -8851,6 +9816,25 @@ def worker_run(snapshots: List[SnapshotInput],
                     frame_executor.shutdown(wait=True)
                 except Exception:
                     pass
+            band_temp_paths = {
+                info["out_npy_path"] for info in cache_band_futures.values()
+            }
+            for state in cache_band_frames.values():
+                band_temp_paths.update(
+                    path for path in state["outputs"] if path is not None
+                )
+            for band_temp_path in band_temp_paths:
+                try:
+                    os.remove(band_temp_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    log(
+                        f"[CACHE BAND] Could not remove temporary band file "
+                        f"{band_temp_path}: {type(exc).__name__}: {exc}"
+                    )
+            cache_band_futures.clear()
+            cache_band_frames.clear()
             for shard_tmpdir in list(shard_tmpdirs):
                 shutil.rmtree(shard_tmpdir, ignore_errors=True)
             shard_tmpdirs.clear()
@@ -10045,7 +11029,8 @@ class App(tk.Tk):
 
         self.skip_water_var = tk.BooleanVar(value=False)
         self.hillshade_var = tk.StringVar(value="normal")
-        self.use_editor_palette_var = tk.BooleanVar(value=False)
+        self.biome_tinting_var = tk.BooleanVar(value=True)
+        self.palette_mode_var = tk.StringVar(value=PALETTE_MODE_MAP)
         self.ymin_var = tk.IntVar(value=0)
         self.ymax_var = tk.IntVar(value=320)
         self.frame_label_mode_var = tk.StringVar(value="No label")
@@ -10086,7 +11071,8 @@ class App(tk.Tk):
         self.single_zmax_var = tk.IntVar(value=0)
         self.single_skip_water_var = tk.BooleanVar(value=False)
         self.single_hillshade_var = tk.StringVar(value="normal")
-        self.single_use_editor_palette_var = tk.BooleanVar(value=False)
+        self.single_biome_tinting_var = tk.BooleanVar(value=True)
+        self.single_palette_mode_var = tk.StringVar(value=PALETTE_MODE_MAP)
         self.single_ymin_var = tk.IntVar(value=0)
         self.single_ymax_var = tk.IntVar(value=320)
 
@@ -10207,7 +11193,16 @@ class App(tk.Tk):
             self.seconds_per_frame_var.set(float(tl.get("seconds_per_frame", self.seconds_per_frame_var.get())))
             self.skip_water_var.set(bool(tl.get("skip_water", self.skip_water_var.get())))
             self.hillshade_var.set(tl.get("hillshade_mode", self.hillshade_var.get()))
-            self.use_editor_palette_var.set(bool(tl.get("use_editor_palette", self.use_editor_palette_var.get())))
+            saved_palette_mode = tl.get("palette_mode")
+            if saved_palette_mode in PALETTE_MODES:
+                self.palette_mode_var.set(saved_palette_mode)
+            else:
+                self.palette_mode_var.set(
+                    PALETTE_MODE_CUSTOM
+                    if bool(tl.get("use_editor_palette", False))
+                    else PALETTE_MODE_MAP
+                )
+            self.biome_tinting_var.set(bool(tl.get("biome_tinting", True)))
             self.ymin_var.set(int(tl.get("y_min", self.ymin_var.get())))
             self.ymax_var.set(int(tl.get("y_max", self.ymax_var.get())))
             self.frame_label_mode_var.set(str(tl.get("frame_label_mode", self.frame_label_mode_var.get())))
@@ -10247,6 +11242,9 @@ class App(tk.Tk):
                 "seconds_per_frame": float(self.seconds_per_frame_var.get()),
                 "skip_water": bool(self.skip_water_var.get()),
                 "hillshade_mode": str(self.hillshade_var.get()),
+                "biome_tinting": bool(self.biome_tinting_var.get()),
+                "palette_mode": str(self.palette_mode_var.get()),
+                "use_editor_palette": self.palette_mode_var.get() == PALETTE_MODE_CUSTOM,
                 "y_min": int(self.ymin_var.get()),
                 "y_max": int(self.ymax_var.get()),
                 "frame_label_mode": str(self.frame_label_mode_var.get()),
@@ -10260,7 +11258,6 @@ class App(tk.Tk):
                 "debug_blocks": bool(self.debug_blocks_var.get()),
                 "debug_raw_ids": bool(self.debug_raw_ids_var.get()),
                 "stop_on_bad_chunk_data": bool(self.stop_on_bad_chunk_var.get()),
-                "use_editor_palette": bool(self.use_editor_palette_var.get()),
                 "crop": {
                     "enabled": bool(self.limit_enabled_var.get()),
                     "auto_crop_90": bool(self.auto_crop_90_var.get()),
@@ -10398,9 +11395,25 @@ class App(tk.Tk):
         ttk.Checkbutton(opts, text="Skip water (treat as transparent)", variable=self.skip_water_var).grid(row=2, column=2, columnspan=2, sticky="w", **pad)
         ttk.Label(opts, text="Hill shading:").grid(row=3, column=2, sticky="w", **pad)
         ttk.Combobox(opts, textvariable=self.hillshade_var, values=["none", "normal", "strong"], state="readonly", style="ActiveReadonly.TCombobox", width=12).grid(row=3, column=3, sticky="w", **pad)
-        ttk.Checkbutton(opts, text="Use palette loaded in palette editor",
-                        variable=self.use_editor_palette_var).grid(
-            row=4, column=2, columnspan=2, sticky="w", **pad)
+        ttk.Checkbutton(
+            opts, text="Biome tinting", variable=self.biome_tinting_var
+        ).grid(row=4, column=2, sticky="w", **pad)
+        ttk.Label(
+            opts,
+            text="Tints grass, foliage, and water by biome on newly built caches "
+                 "(existing caches without biome data stay untinted).",
+            wraplength=330,
+            foreground="#555",
+        ).grid(row=4, column=3, sticky="w", **pad)
+        ttk.Label(opts, text="Color palette:").grid(row=5, column=2, sticky="w", **pad)
+        ttk.Combobox(
+            opts,
+            textvariable=self.palette_mode_var,
+            values=PALETTE_MODES,
+            state="readonly",
+            style="ActiveReadonly.TCombobox",
+            width=26,
+        ).grid(row=5, column=3, sticky="w", **pad)
 
         # Crop
         crop = ttk.LabelFrame(parent, text="Crop / limit render area (block coordinates)")
@@ -10628,9 +11641,24 @@ class App(tk.Tk):
         ttk.Checkbutton(opts, text="Skip water", variable=self.single_skip_water_var).grid(row=2, column=0, sticky="w", **pad)
         ttk.Label(opts, text="Hill shading:").grid(row=2, column=1, sticky="w", **pad)
         ttk.Combobox(opts, textvariable=self.single_hillshade_var, values=["none", "normal", "strong"], state="readonly", width=12).grid(row=2, column=2, sticky="w", **pad)
-        ttk.Checkbutton(opts, text="Use palette loaded in palette editor",
-                        variable=self.single_use_editor_palette_var).grid(
-            row=3, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Checkbutton(
+            opts, text="Biome tinting", variable=self.single_biome_tinting_var
+        ).grid(row=3, column=0, sticky="w", **pad)
+        ttk.Label(
+            opts,
+            text="Tints grass, foliage, and water by biome on newly built caches "
+                 "(existing caches without biome data stay untinted).",
+            wraplength=420,
+            foreground="#555",
+        ).grid(row=3, column=1, columnspan=3, sticky="w", **pad)
+        ttk.Label(opts, text="Color palette:").grid(row=4, column=0, sticky="w", **pad)
+        ttk.Combobox(
+            opts,
+            textvariable=self.single_palette_mode_var,
+            values=PALETTE_MODES,
+            state="readonly",
+            width=26,
+        ).grid(row=4, column=1, columnspan=2, sticky="w", **pad)
 
         crop = ttk.LabelFrame(parent, text="Crop / limit render area (block coordinates)")
         crop.pack(fill="x", padx=10, pady=6)
@@ -12703,6 +13731,8 @@ class App(tk.Tk):
         opt.y_max = int(self.ymax_var.get())
         opt.skip_water = bool(self.skip_water_var.get())
         opt.hillshade_mode = str(self.hillshade_var.get())
+        opt.biome_tinting = bool(self.biome_tinting_var.get())
+        opt.palette_mode = str(self.palette_mode_var.get())
         opt.frame_label_mode = str(self.frame_label_mode_var.get())
         opt.keep_frames = bool(self.keep_frames_var.get())
         # Target preset
@@ -12727,8 +13757,7 @@ class App(tk.Tk):
         opt.z_min = int(self.zmin_var.get())
         opt.x_max = int(self.xmax_var.get())
         opt.z_max = int(self.zmax_var.get())
-        opt.use_editor_palette = bool(self.use_editor_palette_var.get())
-        if opt.use_editor_palette and self._pal.palette:
+        if opt.palette_mode == PALETTE_MODE_CUSTOM and self._pal.palette:
             opt.editor_palette = dict(self._pal.palette)
         return opt
 
@@ -13017,6 +14046,8 @@ class App(tk.Tk):
         opt.y_max = int(self.single_ymax_var.get())
         opt.skip_water = bool(self.single_skip_water_var.get())
         opt.hillshade_mode = str(self.single_hillshade_var.get())
+        opt.biome_tinting = bool(self.single_biome_tinting_var.get())
+        opt.palette_mode = str(self.single_palette_mode_var.get())
         opt.stop_on_bad_chunk_data = bool(self.stop_on_bad_chunk_var.get())
 
         tgt = self.single_target_var.get()
@@ -13030,8 +14061,7 @@ class App(tk.Tk):
         opt.z_min = int(self.single_zmin_var.get())
         opt.x_max = int(self.single_xmax_var.get())
         opt.z_max = int(self.single_zmax_var.get())
-        opt.use_editor_palette = bool(self.single_use_editor_palette_var.get())
-        if opt.use_editor_palette and self._pal.palette:
+        if opt.palette_mode == PALETTE_MODE_CUSTOM and self._pal.palette:
             opt.editor_palette = dict(self._pal.palette)
 
         # --- Crop validation ---
