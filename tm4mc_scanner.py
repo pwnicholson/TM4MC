@@ -6,6 +6,7 @@ of TM4MC's palette and normalization implementation.
 
 from __future__ import annotations
 
+import struct
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import numpy as np
@@ -14,6 +15,24 @@ import numpy as np
 BlockIdFn = Callable[[Any], str]
 NormalizeFn = Callable[[str], str]
 _ORIENTATION_VERIFIED: Set[Tuple[type, type]] = set()
+_LIGHT_KIND_CODES = {
+    "generic": 0,
+    "torch": 1,
+    "soul_torch": 2,
+    "lantern": 3,
+    "soul_lantern": 4,
+    "lava": 5,
+    "glowstone": 6,
+    "sea_lantern": 7,
+    "shroomlight": 8,
+    "froglight": 9,
+    "campfire": 10,
+    "soul_campfire": 11,
+    "magma": 12,
+    "candle": 13,
+    "jack_o_lantern": 14,
+    "copper_torch": 15,
+}
 
 
 def scan_column_surface_and_segments(
@@ -94,13 +113,13 @@ def _get_palette(chunk: Any, raw_block_id: BlockIdFn, normalize_block_id: Normal
         return None
 
     raw_values = [raw_block_id(item) for item in palette_items]
-    normalized = [normalize_block_id(value) for value in raw_values]
+    normalized_values = [normalize_block_id(value) for value in raw_values]
     opaque_lut = np.asarray(
-        [value not in air_like and value not in transparent_like for value in normalized],
+        [value not in air_like and value not in transparent_like for value in normalized_values],
         dtype=np.bool_,
     )
-    dry_lut = opaque_lut & np.asarray([value not in water_like for value in normalized], dtype=np.bool_)
-    return palette_items, raw_values, opaque_lut, dry_lut
+    dry_lut = opaque_lut & np.asarray([value not in water_like for value in normalized_values], dtype=np.bool_)
+    return palette_items, raw_values, normalized_values, opaque_lut, dry_lut
 
 
 def _get_section_keys(blocks: Any) -> Optional[List[int]]:
@@ -234,7 +253,7 @@ def scan_chunk_vectorized(
     if palette_data is None or section_keys is None:
         return fallback()
 
-    palette_items, raw_values, opaque_lut, dry_lut = palette_data
+    palette_items, raw_values, _normalized_values, opaque_lut, dry_lut = palette_data
     # Verify indexing against Amulet's public block lookup before trusting array axes.
     first_section = None
     first_cy = None
@@ -373,6 +392,222 @@ def scan_chunk_vectorized(
         "seg_bottom": seg_bottom,
         "seg_raw": seg_raw,
     }
+
+
+def extract_cache_v2_layers(
+    chunk: Any,
+    scanned: Dict[str, Any],
+    y_min: int,
+    y_max: int,
+    raw_block_id: BlockIdFn,
+    normalize_block_id: NormalizeFn,
+    air_like: Set[str],
+    transparent_like: Set[str],
+    water_like: Set[str],
+) -> Dict[str, Any]:
+    """Extract sparse surface under-layers, connectors, and emitters for one chunk."""
+    under_raw: List[Optional[str]] = [None] * 256
+    under_y = np.asarray(scanned["top_y"], dtype=np.int16).copy()
+    result: Dict[str, Any] = {
+        "under_raw": under_raw,
+        "under_y": under_y,
+        "connector_payload": b"",
+        "light_payload": b"",
+    }
+
+    palette_data = _get_palette(
+        chunk, raw_block_id, normalize_block_id, air_like, transparent_like, water_like
+    )
+    section_keys = _get_section_keys(getattr(chunk, "blocks", None))
+    if palette_data is None or section_keys is None:
+        return result
+    _, raw_values, normalized_values, _, _ = palette_data
+    normalized_by_raw = dict(zip(raw_values, normalized_values))
+    sections: Dict[int, np.ndarray] = {}
+    for cy in section_keys:
+        section_base = cy * 16
+        if section_base > y_max or section_base + 15 < y_min:
+            continue
+        section = _read_subchunk(chunk, cy)
+        if section is None:
+            return result
+        sections[cy] = section
+
+    def block_index(lx: int, y: int, lz: int) -> Optional[int]:
+        section = sections.get(y // 16)
+        if section is None:
+            return None
+        index = int(section[lx, y % 16, lz])
+        return index if 0 <= index < len(raw_values) else None
+
+    def block_name(lx: int, y: int, lz: int) -> Optional[str]:
+        index = block_index(lx, y, lz)
+        return raw_values[index] if index is not None else None
+
+    def normalized_name(lx: int, y: int, lz: int) -> Optional[str]:
+        index = block_index(lx, y, lz)
+        return normalized_values[index] if index is not None else None
+
+    def looks_non_full(name: str) -> bool:
+        return any(token in name for token in (
+            "slab", "stairs", "fence", "wall", "pane", "iron_bars",
+            "door", "trapdoor", "torch", "button", "pressure_plate",
+            "carpet", "rail", "sign", "ladder", "candle", "campfire",
+            "chain", "rod", "flower", "sapling", "mushroom", "snow_layer",
+        ))
+
+    top_y = np.asarray(scanned["top_y"])
+    top_found = np.asarray(scanned["top_found"])
+    top_raw = scanned["top_raw"]
+    dry_found = np.asarray(scanned["dry_found"])
+    found_surface_ys = top_y[top_found.astype(bool)]
+    if not found_surface_ys.size:
+        return result
+    surface_min_y = int(found_surface_ys.min()) - 15
+    surface_max_y = int(found_surface_ys.max()) + 15
+    for lz in range(16):
+        for lx in range(16):
+            if not top_found[lz, lx]:
+                continue
+            cell = lz * 16 + lx
+            surface_y = int(top_y[lz, lx])
+            surface_name = normalized_by_raw.get(str(top_raw[cell]), "")
+            above = normalized_name(lx, surface_y + 1, lz)
+            if above is not None and above not in air_like:
+                surface_y += 1
+                surface_name = above
+            if not (
+                surface_name in water_like
+                or surface_name in transparent_like
+                or looks_non_full(surface_name)
+            ):
+                continue
+            if not dry_found[lz, lx]:
+                continue
+            for y in range(surface_y - 1, int(y_min) - 1, -1):
+                candidate = normalized_name(lx, y, lz)
+                if candidate is None:
+                    continue
+                if (
+                    candidate not in air_like
+                    and candidate not in transparent_like
+                    and candidate not in water_like
+                    and not looks_non_full(candidate)
+                ):
+                    raw = block_name(lx, y, lz)
+                    if raw is not None:
+                        under_raw[cell] = raw
+                        under_y[lz, lx] = y
+                    break
+
+    connector_masks: Dict[int, int] = {}
+    light_records: List[Tuple[int, int, int, int, int]] = []
+
+    def connector_type(name: str) -> Optional[str]:
+        if "fence" in name and "gate" not in name:
+            return "fence"
+        if "wall" in name:
+            return "wall"
+        if "glass_pane" in name or "pane" in name or "iron_bars" in name:
+            return "pane"
+        return None
+
+    def emitted_level(name: str) -> int:
+        if "magma" in name:
+            return 3
+        if "torch" in name:
+            return 14
+        if "candle" in name:
+            return 3
+        return 15
+
+    def light_kind(name: str) -> int:
+        for token in (
+            "soul_torch", "copper_torch", "torch", "soul_lantern",
+            "sea_lantern", "jack_o_lantern", "lantern", "lava", "glowstone",
+            "shroomlight", "froglight", "soul_campfire", "campfire", "magma",
+            "candle",
+        ):
+            if token in name:
+                return _LIGHT_KIND_CODES[token]
+        return _LIGHT_KIND_CODES["generic"]
+
+    def is_light_emitter(name: str) -> bool:
+        return any(token in name for token in (
+            "torch", "lantern", "glowstone", "lava", "sea_lantern",
+            "shroomlight", "froglight", "campfire", "magma", "candle",
+            "jack_o_lantern",
+        ))
+
+    palette_candidates = []
+    for palette_index, normalized in enumerate(normalized_values):
+        kind = connector_type(normalized)
+        emitter = is_light_emitter(normalized)
+        if kind is not None or emitter:
+            palette_candidates.append(
+                (palette_index, normalized, kind, emitter)
+            )
+
+    for cy, section in sections.items():
+        section_base = cy * 16
+        if section_base > surface_max_y or section_base + 15 < surface_min_y:
+            continue
+        lo = max(0, int(y_min) - section_base, surface_min_y - section_base)
+        hi = min(15, int(y_max) - section_base, surface_max_y - section_base)
+        if lo > hi:
+            continue
+        section_ids = section[:, lo:hi + 1, :]
+        for palette_index, normalized, kind, emitter in palette_candidates:
+            positions = np.argwhere(section_ids == palette_index)
+            if positions.size == 0:
+                continue
+            if kind is not None:
+                for lx, local_y, lz in positions:
+                    y = section_base + lo + int(local_y)
+                    masks = 0
+                    for bit, dx, dz in ((0, 0, -1), (1, 1, 0), (2, 0, 1), (3, -1, 0)):
+                        nx, nz = int(lx) + dx, int(lz) + dz
+                        if not (0 <= nx < 16 and 0 <= nz < 16):
+                            continue
+                        neighbor_index = block_index(nx, y, nz)
+                        if neighbor_index is None:
+                            continue
+                        neighbor_name = normalized_values[neighbor_index]
+                        neighbor_kind = connector_type(neighbor_name)
+                        if neighbor_kind is not None or (
+                            kind == "pane" and "glass" in neighbor_name
+                        ) or (
+                            neighbor_name not in air_like
+                            and neighbor_name not in transparent_like
+                            and neighbor_name not in water_like
+                        ):
+                            masks |= 1 << bit
+                    cell = int(lz) * 16 + int(lx)
+                    connector_masks[cell] = connector_masks.get(cell, 0) | masks
+
+            if not emitter:
+                continue
+            for lx, local_y, lz in positions:
+                cell_x, cell_z = int(lx), int(lz)
+                surface = int(top_y[cell_z, cell_x])
+                y = section_base + lo + int(local_y)
+                if top_found[cell_z, cell_x] and surface - 15 <= y <= surface + 15:
+                    light_records.append((
+                        cell_x, cell_z, y - surface, emitted_level(normalized),
+                        light_kind(normalized),
+                    ))
+
+    connector_records = [
+        value
+        for cell, mask in sorted(connector_masks.items())
+        for value in (cell, mask)
+    ]
+    result["connector_payload"] = bytes(connector_records)
+    result["light_payload"] = b"".join(
+        struct.pack("<BBbBB", cell_x, cell_z, dy, level, kind)
+        for cell_x, cell_z, dy, level, kind in sorted(light_records)
+    )
+    return result
 
 
 def _scan_chunk_fallback(chunk: Any, y_min: int, y_max: int, include_segments: bool,

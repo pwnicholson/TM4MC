@@ -5,6 +5,7 @@ import os
 import sqlite3
 import struct
 import tempfile
+import zlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -326,6 +327,8 @@ class CacheWriter:
         self._block_to_id: Dict[str, int] = {}
         self._biome_to_id: Dict[str, int] = {}
         self._biome_tables_created = False
+        self._connector_table_created = False
+        self._light_table_created = False
         self._chunk_count = 0
 
         meta = dict(metadata)
@@ -397,32 +400,69 @@ class CacheWriter:
             (int(cx), int(cz), sqlite3.Binary(biome_payload)),
         )
 
-    def finalize(self, extra_metadata: Optional[Dict[str, Any]] = None) -> None:
-        meta = {
-            "chunk_count": self._chunk_count,
-            "block_count": len(self._block_to_id),
-        }
-        if extra_metadata:
-            meta.update(extra_metadata)
-        for key, value in meta.items():
+    def write_chunk_connectors(self, cx: int, cz: int, payload: bytes) -> None:
+        if not payload:
+            return
+        if not self._connector_table_created:
             self.conn.execute(
-                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
-                (str(key), _json_dumps(value)),
+                "CREATE TABLE chunk_connectors (cx INTEGER, cz INTEGER, payload BLOB, PRIMARY KEY (cx, cz))"
             )
-        self.conn.commit()
-        self.conn.close()
+            self._connector_table_created = True
+        self.conn.execute(
+            "INSERT OR REPLACE INTO chunk_connectors (cx, cz, payload) VALUES (?, ?, ?)",
+            (int(cx), int(cz), sqlite3.Binary(payload)),
+        )
 
-        # Build the outer-header metadata (quick inspection without decompressing)
-        outer_meta: Dict[str, Any] = {"format_version": CACHE_FORMAT_VERSION}
-        for key in ("source_name", "source_size", "source_hash", "cache_mode", "dimension", "y_min", "y_max"):
-            if key in self._init_metadata:
-                outer_meta[key] = self._init_metadata[key]
+    def write_chunk_lights(self, cx: int, cz: int, payload: bytes) -> None:
+        """Store packed 5-byte ``<BBbBB`` light records (cell x/z, dy, level, kind)."""
+        if not payload:
+            return
+        if not self._light_table_created:
+            self.conn.execute(
+                "CREATE TABLE chunk_lights (cx INTEGER, cz INTEGER, payload BLOB, PRIMARY KEY (cx, cz))"
+            )
+            self._light_table_created = True
+        self.conn.execute(
+            "INSERT OR REPLACE INTO chunk_lights (cx, cz, payload) VALUES (?, ?, ?)",
+            (int(cx), int(cz), sqlite3.Binary(payload)),
+        )
 
-        _compress_cache(self.tmp_path, self.cache_path, outer_meta)
+    def finalize(self, extra_metadata: Optional[Dict[str, Any]] = None) -> None:
         try:
-            os.unlink(self.tmp_path)
-        except Exception:
-            pass
+            meta = {
+                "chunk_count": self._chunk_count,
+                "block_count": len(self._block_to_id),
+            }
+            if extra_metadata:
+                meta.update(extra_metadata)
+            for key, value in meta.items():
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+                    (str(key), _json_dumps(value)),
+                )
+            self.conn.commit()
+            self.conn.close()
+
+            outer_meta: Dict[str, Any] = {"format_version": CACHE_FORMAT_VERSION}
+            for key in ("source_name", "source_size", "source_hash", "cache_mode", "dimension", "y_min", "y_max"):
+                if key in self._init_metadata:
+                    outer_meta[key] = self._init_metadata[key]
+
+            _compress_cache(self.tmp_path, self.cache_path, outer_meta)
+            try:
+                os.unlink(self.tmp_path)
+            except FileNotFoundError:
+                pass
+        except BaseException:
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                pass
+            try:
+                os.unlink(self.tmp_path)
+            except FileNotFoundError:
+                pass
+            raise
 
 
 def read_cache_header(cache_path: str) -> Dict[str, Any]:
@@ -619,12 +659,49 @@ def read_biome_lookup(cache_path: str) -> Dict[int, str]:
                 pass
 
 
+def iter_chunk_sidecar_rows(cache_path: str, table_name: str) -> Iterator[Tuple[int, int, bytes]]:
+    if table_name not in {"chunk_connectors", "chunk_lights"}:
+        raise ValueError(f"Unsupported cache sidecar table: {table_name!r}")
+    conn, tmp = open_cache_sqlite(cache_path)
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+        rows = (
+            conn.execute(
+                f"SELECT cx, cz, payload FROM {table_name} ORDER BY cz ASC, cx ASC"
+            ).fetchall()
+            if exists is not None else []
+        )
+    finally:
+        conn.close()
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+    for row in rows:
+        yield int(row[0]), int(row[1]), bytes(row[2])
+
+
 _SURFACE_PAYLOAD_MAGIC = b"TMS1"
+_SURFACE_PAYLOAD_V2_MAGIC = b"TMS2"
 _SURFACE_SHAPE = (16, 16)
 _SURFACE_ARRAY_BYTES = 16 * 16
 _SURFACE_PAYLOAD_SIZE = 4 + (16 * 16 * (4 + 4 + 2 + 2 + 1 + 1))
 _BIOME_PAYLOAD_MAGIC = b"TMB1"
 _BIOME_PAYLOAD_SIZE = 4 + (16 * 16 * 4)
+_BIOME_PAYLOAD_V2_MAGIC = b"TMB2"
+_SURFACE_V2_HEADER = struct.Struct("<hB")
+
+
+def encode_biome_payload_v2(biome_ids: np.ndarray) -> bytes:
+    values = np.asarray(biome_ids).reshape(_SURFACE_SHAPE)
+    if values.size and (int(values.min()) < 0 or int(values.max()) > 0xFFFF):
+        raise ValueError("TMB2 biome IDs must fit in uint16")
+    quart_grid = np.ascontiguousarray(values[::4, ::4], dtype=np.dtype("<u2"))
+    return _BIOME_PAYLOAD_V2_MAGIC + zlib.compress(quart_grid.tobytes(), level=6)
 
 
 def encode_biome_payload(biome_ids: np.ndarray) -> bytes:
@@ -634,6 +711,20 @@ def encode_biome_payload(biome_ids: np.ndarray) -> bytes:
 
 
 def decode_biome_payload(payload: bytes) -> np.ndarray:
+    if payload[:4] == _BIOME_PAYLOAD_V2_MAGIC:
+        try:
+            raw = zlib.decompress(payload[4:])
+        except zlib.error as exc:
+            raise ValueError("Invalid TMB2 biome payload compression") from exc
+        expected_size = 4 * 4 * 2
+        if len(raw) != expected_size:
+            raise ValueError(
+                f"Invalid TMB2 biome payload size: expected {expected_size}, got {len(raw)}"
+            )
+        quart_grid = np.frombuffer(raw, dtype=np.dtype("<u2")).reshape((4, 4))
+        return np.repeat(np.repeat(quart_grid, 4, axis=0), 4, axis=1).astype(
+            np.uint32, copy=False
+        )
     if payload[:4] != _BIOME_PAYLOAD_MAGIC or len(payload) != _BIOME_PAYLOAD_SIZE:
         raise ValueError(f"Invalid TMB1 biome payload size or header: got {len(payload)} bytes")
     return np.frombuffer(
@@ -642,6 +733,119 @@ def decode_biome_payload(payload: bytes) -> np.ndarray:
         count=_SURFACE_ARRAY_BYTES,
         offset=4,
     ).reshape(_SURFACE_SHAPE).copy()
+
+
+def encode_surface_payload_v2(
+    top_id: np.ndarray,
+    top_y: np.ndarray,
+    under_id: np.ndarray,
+    under_y: np.ndarray,
+    dry_found: Optional[np.ndarray] = None,
+) -> bytes:
+    top_ids = np.asarray(top_id).reshape(_SURFACE_SHAPE)
+    under_ids = np.asarray(under_id).reshape(_SURFACE_SHAPE)
+    if top_ids.size and (
+        int(top_ids.min()) < 0 or int(top_ids.max()) > 0xFFFF
+        or int(under_ids.min()) < 0 or int(under_ids.max()) > 0xFFFF
+    ):
+        raise ValueError("TMS2 block IDs must fit in uint16")
+    top_ids = np.ascontiguousarray(top_ids, dtype=np.dtype("<u2"))
+    under_ids = np.ascontiguousarray(under_ids, dtype=np.dtype("<u2"))
+    top_ys = np.ascontiguousarray(top_y, dtype=np.dtype("<i2")).reshape(_SURFACE_SHAPE)
+    under_ys = np.ascontiguousarray(under_y, dtype=np.dtype("<i2")).reshape(_SURFACE_SHAPE)
+    has_dry = (
+        top_ids != 0
+        if dry_found is None
+        else np.ascontiguousarray(dry_found, dtype=np.uint8).reshape(_SURFACE_SHAPE).astype(bool)
+    )
+    if np.any((under_ids != 0) & (top_ids == 0)):
+        raise ValueError("TMS2 under-layer IDs require a non-empty top layer")
+    if np.any((under_ids != 0) & ~has_dry):
+        raise ValueError("TMS2 under-layer IDs require a found dry layer")
+
+    found_top = top_ids != 0
+    base_y = int(top_ys[found_top].min()) if np.any(found_top) else 0
+    top_deltas = np.where(found_top, top_ys.astype(np.int32) - base_y, 0)
+    under_deltas = np.where(
+        under_ids != 0,
+        top_ys.astype(np.int32) - under_ys.astype(np.int32),
+        0,
+    )
+    if np.any((top_deltas < 0) | (top_deltas > 0x7FFF)):
+        raise ValueError("TMS2 top-layer Y span exceeds int16 offset range")
+    under_deltas = np.where(under_ids != 0, np.clip(under_deltas, 0, 0xFF), 0)
+
+    use_int16 = bool(np.any(top_deltas > 0xFF))
+    delta_dtype = np.dtype("<i2") if use_int16 else np.dtype("u1")
+    raw = b"".join((
+        _SURFACE_V2_HEADER.pack(base_y, int(use_int16)),
+        top_ids.tobytes(),
+        np.ascontiguousarray(top_deltas, dtype=delta_dtype).tobytes(),
+        under_ids.tobytes(),
+        np.ascontiguousarray(
+            np.where(has_dry, under_deltas, 0xFF), dtype=np.dtype("u1")
+        ).tobytes(),
+    ))
+    return _SURFACE_PAYLOAD_V2_MAGIC + zlib.compress(raw, level=6)
+
+
+def decode_surface_payload_v2(payload: bytes) -> Dict[str, np.ndarray]:
+    if payload[:4] != _SURFACE_PAYLOAD_V2_MAGIC:
+        raise ValueError("Invalid TMS2 surface payload magic")
+    try:
+        raw = zlib.decompress(payload[4:])
+    except zlib.error as exc:
+        raise ValueError("Invalid TMS2 surface payload compression") from exc
+    if len(raw) < _SURFACE_V2_HEADER.size:
+        raise ValueError("Invalid TMS2 surface payload: truncated header")
+    base_y, int16_deltas = _SURFACE_V2_HEADER.unpack_from(raw)
+    if int16_deltas not in (0, 1):
+        raise ValueError("Invalid TMS2 surface payload: unsupported top delta type")
+    top_delta_dtype = np.dtype("<i2") if int16_deltas else np.dtype("u1")
+    expected_size = (
+        _SURFACE_V2_HEADER.size
+        + _SURFACE_ARRAY_BYTES * (2 + top_delta_dtype.itemsize + 2 + 1)
+    )
+    if len(raw) != expected_size:
+        raise ValueError(
+            f"Invalid TMS2 surface payload size: expected {expected_size}, got {len(raw)}"
+        )
+
+    offset = _SURFACE_V2_HEADER.size
+
+    def take(dtype: np.dtype) -> np.ndarray:
+        nonlocal offset
+        size = _SURFACE_ARRAY_BYTES * dtype.itemsize
+        result = np.frombuffer(raw, dtype=dtype, count=_SURFACE_ARRAY_BYTES, offset=offset)
+        offset += size
+        return result.reshape(_SURFACE_SHAPE).copy()
+
+    top_id = take(np.dtype("<u2"))
+    top_dy = take(top_delta_dtype).astype(np.int32, copy=False)
+    under_id = take(np.dtype("<u2"))
+    under_dy = take(np.dtype("u1")).astype(np.int32, copy=False)
+    top_y = (int(base_y) + top_dy).astype(np.int16)
+    dry_present = under_dy != 0xFF
+    dry_id = np.where(
+        under_id != 0,
+        under_id,
+        np.where(dry_present, top_id, 0),
+    ).astype(np.uint16, copy=False)
+    dry_y = np.where(
+        under_id != 0,
+        top_y.astype(np.int32) - under_dy,
+        top_y.astype(np.int32),
+    ).astype(np.int16)
+    top_found = (top_id != 0).astype(np.uint8)
+    dry_found = ((under_id != 0) | ((top_id != 0) & dry_present)).astype(np.uint8)
+    return {
+        "top_id": top_id.astype(np.uint32),
+        "top_y": top_y,
+        "top_found": top_found,
+        "dry_id": dry_id.astype(np.uint32),
+        "dry_y": dry_y,
+        "dry_found": dry_found,
+    }
 
 
 def encode_surface_payload(top_id: np.ndarray, top_y: np.ndarray, top_found: np.ndarray, dry_id: np.ndarray, dry_y: np.ndarray, dry_found: np.ndarray) -> bytes:
@@ -660,6 +864,8 @@ def encode_surface_payload(top_id: np.ndarray, top_y: np.ndarray, top_found: np.
 
 
 def decode_surface_payload(payload: bytes) -> Dict[str, np.ndarray]:
+    if payload[:4] == _SURFACE_PAYLOAD_V2_MAGIC:
+        return decode_surface_payload_v2(payload)
     if payload[:4] == _SURFACE_PAYLOAD_MAGIC:
         if len(payload) != _SURFACE_PAYLOAD_SIZE:
             raise ValueError(

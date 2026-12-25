@@ -78,8 +78,9 @@ from tm4mc_cache import (
     discover_snapshot_inputs,
     discover_with_diagnostics,
     encode_deep_payload,
-    encode_biome_payload,
-    encode_surface_payload,
+    encode_biome_payload_v2,
+    encode_surface_payload_v2,
+    iter_chunk_sidecar_rows,
     is_cache_file,
     is_world_folder,
     iter_chunk_rows,
@@ -90,7 +91,11 @@ from tm4mc_cache import (
     sidecar_cache_path,
     snapshot_stem,
 )
-from tm4mc_scanner import extract_surface_biomes, scan_chunk_vectorized
+from tm4mc_scanner import (
+    extract_cache_v2_layers,
+    extract_surface_biomes,
+    scan_chunk_vectorized,
+)
 from tm4mc_shading import (
     NON_SHADOW_BLOCK_SUBSTRINGS,
     apply_altitude_tint_stripped,
@@ -130,26 +135,58 @@ def _unregister_process_pool(pool: Any) -> None:
 def _force_stop_registered_pools(log_cb: Optional[Callable[[str], None]] = None) -> None:
     with _ACTIVE_PROCESS_POOLS_LOCK:
         pools = list(_ACTIVE_PROCESS_POOLS)
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
     for pool in pools:
+        procs = []
+        try:
+            pool_procs = getattr(pool, "_processes", None)
+            if isinstance(pool_procs, dict):
+                procs = [proc for proc in pool_procs.values() if proc is not None]
+        except Exception:
+            pass
+        if psutil is not None:
+            for proc in procs:
+                try:
+                    if proc.pid and proc.is_alive():
+                        children = psutil.Process(proc.pid).children(recursive=True)
+                        for child in children:
+                            try:
+                                child.terminate()
+                            except psutil.Error:
+                                pass
+                        _gone, alive = psutil.wait_procs(children, timeout=1.0)
+                        for child in alive:
+                            try:
+                                child.kill()
+                            except psutil.Error:
+                                pass
+                except (psutil.Error, OSError):
+                    pass
         try:
             pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
         try:
-            procs = getattr(pool, "_processes", None)
-            if isinstance(procs, dict):
-                for _pid, proc in list(procs.items()):
-                    try:
-                        if proc is not None and proc.is_alive():
-                            proc.terminate()
-                    except Exception:
-                        pass
-                for _pid, proc in list(procs.items()):
-                    try:
-                        if proc is not None and proc.is_alive() and hasattr(proc, "kill"):
-                            proc.kill()
-                    except Exception:
-                        pass
+            for proc in procs:
+                try:
+                    if proc.is_alive():
+                        proc.terminate()
+                except Exception:
+                    pass
+            for proc in procs:
+                try:
+                    if proc.is_alive() and hasattr(proc, "kill"):
+                        proc.kill()
+                except Exception:
+                    pass
+            for proc in procs:
+                try:
+                    proc.join(timeout=1.0)
+                except Exception:
+                    pass
         except Exception:
             pass
     if log_cb:
@@ -5064,6 +5101,26 @@ def _cache_scan_one_chunk(coord: Tuple[int, int]) -> Tuple[int, int, Optional[Di
     )
     if scanned is not None:
         scanned["biome_names"] = extract_surface_biomes(chunk, scanned["top_y"])
+        try:
+            scanned["v2_layers"] = extract_cache_v2_layers(
+                chunk,
+                scanned,
+                _cache_worker_y_min,
+                _cache_worker_y_max,
+                _raw_block_id,
+                normalize_block_id,
+                AIR_LIKE,
+                TRANSPARENT_LIKE,
+                WATER_LIKE,
+            )
+        except Exception as exc:
+            scanned["v2_layers"] = {
+                "under_raw": [None] * 256,
+                "under_y": scanned["top_y"],
+                "connector_payload": b"",
+                "light_payload": b"",
+            }
+            scanned["v2_layer_error"] = f"{type(exc).__name__}: {exc}"
     return cx, cz, scanned
 
 
@@ -5091,6 +5148,7 @@ def build_snapshot_cache(
 
     cache_path = output_path or sidecar_cache_path(source_path, dimension, cache_mode)
     world0 = None
+    writer: Optional[CacheWriter] = None
     tmpdir = tempfile.mkdtemp(prefix="tm4mc_cache_")
 
     try:
@@ -5227,14 +5285,24 @@ def build_snapshot_cache(
                 skipped_chunks[(int(cx), int(cz))] = skip_reason
             if scanned is not None:
                 top_id = np.zeros((16, 16), dtype=np.uint32)
-                dry_id = np.zeros((16, 16), dtype=np.uint32)
+                under_id = np.zeros((16, 16), dtype=np.uint32)
+                v2_layers = scanned.get("v2_layers", {})
+                if scanned.get("v2_layer_error") and log_cb is not None:
+                    log_cb(
+                        f"[CACHE LAYERS] Chunk ({cx},{cz}) sparse-layer extraction "
+                        f"failed: {scanned['v2_layer_error']}"
+                    )
+                under_raw = v2_layers.get("under_raw", [None] * 256)
+                under_y = np.asarray(
+                    v2_layers.get("under_y", scanned["top_y"]), dtype=np.int16
+                )
                 for lz in range(16):
                     for lx in range(16):
                         flat = lz * 16 + lx
                         if int(scanned["top_found"][lz, lx]) != 0:
                             top_id[lz, lx] = writer.ensure_block_id(scanned["top_raw"][flat])
-                        if int(scanned["dry_found"][lz, lx]) != 0:
-                            dry_id[lz, lx] = writer.ensure_block_id(scanned["dry_raw"][flat])
+                        if under_raw[flat]:
+                            under_id[lz, lx] = writer.ensure_block_id(str(under_raw[flat]))
 
                 if include_segments:
                     seg_block_id = np.asarray(
@@ -5250,15 +5318,20 @@ def build_snapshot_cache(
                 else:
                     deep_payload = None
 
-                surface_payload = encode_surface_payload(
+                surface_payload = encode_surface_payload_v2(
                     top_id,
                     scanned["top_y"],
-                    scanned["top_found"],
-                    dry_id,
-                    scanned["dry_y"],
+                    under_id,
+                    under_y,
                     scanned["dry_found"],
                 )
                 writer.write_chunk(cx, cz, surface_payload, deep_payload)
+                if v2_layers.get("connector_payload"):
+                    writer.write_chunk_connectors(
+                        cx, cz, v2_layers["connector_payload"]
+                    )
+                if v2_layers.get("light_payload"):
+                    writer.write_chunk_lights(cx, cz, v2_layers["light_payload"])
                 biome_names = scanned.get("biome_names")
                 if biome_names is not None:
                     biome_ids = np.zeros((16, 16), dtype=np.uint32)
@@ -5269,7 +5342,7 @@ def build_snapshot_cache(
                             )
                     if np.any(biome_ids):
                         writer.write_chunk_biomes(
-                            cx, cz, encode_biome_payload(biome_ids)
+                            cx, cz, encode_biome_payload_v2(biome_ids)
                         )
                 written_chunks += 1
                 _written_cxs.append(int(cx))
@@ -5319,6 +5392,26 @@ def build_snapshot_cache(
                         scanned["biome_names"] = extract_surface_biomes(
                             chunk, scanned["top_y"]
                         )
+                        try:
+                            scanned["v2_layers"] = extract_cache_v2_layers(
+                                chunk,
+                                scanned,
+                                int(y_min),
+                                int(y_max),
+                                _raw_block_id,
+                                normalize_block_id,
+                                AIR_LIKE,
+                                TRANSPARENT_LIKE,
+                                WATER_LIKE,
+                            )
+                        except Exception as exc:
+                            scanned["v2_layers"] = {
+                                "under_raw": [None] * 256,
+                                "under_y": scanned["top_y"],
+                                "connector_payload": b"",
+                                "light_payload": b"",
+                            }
+                            scanned["v2_layer_error"] = f"{type(exc).__name__}: {exc}"
                     _process_scanned_chunk(cx, cz, scanned)
                 except Exception as exc:
                     if stop_on_bad_chunk_data:
@@ -5611,6 +5704,23 @@ def build_snapshot_cache(
                     log_cb(f"  {reason}: {coord_str}")
             log_cb(f"Cache written: {cache_path}")
         return cache_path
+    except BaseException:
+        if writer is not None:
+            try:
+                writer.conn.close()
+            except Exception:
+                pass
+        try:
+            os.unlink(cache_path + ".tmp")
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_exc:
+            if log_cb is not None:
+                log_cb(
+                    f"[CACHE CLEANUP] Could not remove incomplete cache file "
+                    f"{cache_path}.tmp: {type(cleanup_exc).__name__}: {cleanup_exc}"
+                )
+        raise
     finally:
         try:
             if world0 is not None:
@@ -5619,8 +5729,12 @@ def build_snapshot_cache(
             pass
         try:
             _safe_cleanup_dir(tmpdir)
-        except Exception:
-            pass
+        except OSError as exc:
+            if log_cb is not None:
+                log_cb(
+                    f"[CACHE CLEANUP] Could not remove temporary extraction folder "
+                    f"{tmpdir}: {type(exc).__name__}: {exc}"
+                )
 
 
 class _FileCancelFlag:
@@ -5978,11 +6092,15 @@ def _merge_shard_cache_files(
                     source_index = int(source_id)
                     raw = lookup[source_index] if 0 <= source_index < len(lookup) else "minecraft:air"
                     destination[(source_ids == source_index) & found.astype(bool)] = writer.ensure_block_id(raw)
-            remapped_surface = encode_surface_payload(
+            under_mask = (
+                (remapped_dry != remapped_top)
+                | (arrays["dry_y"] != arrays["top_y"])
+            ) & arrays["dry_found"].astype(bool)
+            remapped_under = np.where(under_mask, remapped_dry, 0).astype(np.uint32)
+            remapped_surface = encode_surface_payload_v2(
                 remapped_top,
                 arrays["top_y"],
-                arrays["top_found"],
-                remapped_dry,
+                remapped_under,
                 arrays["dry_y"],
                 arrays["dry_found"],
             )
@@ -6021,9 +6139,16 @@ def _merge_shard_cache_files(
                         )
                 if np.any(remapped_biome_ids):
                     writer.write_chunk_biomes(
-                        cx, cz, encode_biome_payload(remapped_biome_ids)
+                        cx, cz, encode_biome_payload_v2(remapped_biome_ids)
                     )
             written_coords.append((int(cx), int(cz)))
+
+        for table_name, write_sidecar in (
+            ("chunk_connectors", writer.write_chunk_connectors),
+            ("chunk_lights", writer.write_chunk_lights),
+        ):
+            for cx, cz, payload in iter_chunk_sidecar_rows(shard_path, table_name):
+                write_sidecar(cx, cz, payload)
 
     actual_bounds = None
     if written_coords:
@@ -7835,6 +7960,15 @@ def worker_run(snapshots: List[SnapshotInput],
         log(f"Target: {opt.target_preset} | performance mode=automatic")
         if output_cache_mode:
             log(f"Output cache mode: {output_cache_mode}")
+        log(
+            f"Hill shading: {opt.hillshade_mode} | Biome tinting: {opt.biome_tinting} "
+            f"| Color palette: {opt.palette_mode}"
+        )
+        log(
+            f"Skip water: {opt.skip_water} | Frame labels: "
+            f"{str(getattr(opt, 'frame_label_mode', 'No label') or 'No label')} "
+            f"| Keep frames: {getattr(opt, 'keep_frames', False)}"
+        )
         if opt.auto_crop_90:
             log("Crop: auto crop to 90% rendered areas (sampling pending)")
         elif opt.limit_enabled:
@@ -9836,7 +9970,15 @@ def worker_run(snapshots: List[SnapshotInput],
             cache_band_futures.clear()
             cache_band_frames.clear()
             for shard_tmpdir in list(shard_tmpdirs):
-                shutil.rmtree(shard_tmpdir, ignore_errors=True)
+                try:
+                    shutil.rmtree(shard_tmpdir)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    log(
+                        f"[CACHE CLEANUP] Could not remove temporary shard folder "
+                        f"{shard_tmpdir}: {type(exc).__name__}: {exc}"
+                    )
             shard_tmpdirs.clear()
 
         # Retry stalled and memory-constrained frames serially after the main pool stops.
@@ -10386,7 +10528,13 @@ def cache_build_worker(
     cancel_path = os.path.join(job_dir, "cancel")
     progress_events: deque = deque()
     progress_state: Dict[int, Dict[str, Any]] = {}
-    futures: Dict[Any, Tuple[int, str, str, str, str]] = {}
+    futures: Dict[Any, Dict[str, Any]] = {}
+    shard_groups: Dict[int, Dict[str, Any]] = {}
+    shard_plans: Dict[int, Dict[str, Any]] = {}
+    shards_per_job = (
+        max(1, min(8, worker_count // max(1, len(work_items))))
+        if len(work_items) < worker_count else 1
+    )
 
     def log(message: str) -> None:
         msgq.put(("log", message))
@@ -10397,7 +10545,10 @@ def cache_build_worker(
         done_chunks = sum(min(int(state["current"]), int(state["total"])) for state in states)
         active_states = [
             state for state in states
-            if not state["finished"] and os.path.isfile(state["progress_path"])
+            if not state["finished"] and any(
+                os.path.isfile(worker_file["progress_path"])
+                for worker_file in state.get("worker_files", [])
+            )
         ]
         remaining = max(0, total_chunks - done_chunks)
         now = time.time()
@@ -10426,29 +10577,155 @@ def cache_build_worker(
     def poll_worker_files() -> None:
         now = time.time()
         for item_index, state in progress_state.items():
-            progress_path = state["progress_path"]
-            log_path = state["log_path"]
-            try:
-                with open(progress_path, "r", encoding="utf-8") as stream:
-                    payload = json.load(stream)
-                current = int(payload.get("current", 0))
-                total = max(1, int(payload.get("total", state["total"])))
-                previous = int(state["current"])
-                delta = max(0, current - previous)
-                if delta:
-                    progress_events.append((now, float(delta)))
-                state.update(current=current, total=total, last_time=now)
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
-            try:
-                with open(log_path, "r", encoding="utf-8") as stream:
-                    stream.seek(state["log_offset"])
-                    additions = stream.read()
-                    state["log_offset"] = stream.tell()
-                for line in additions.splitlines():
-                    log(line)
-            except OSError:
-                pass
+            current_total = 0
+            expected_total = 0
+            for worker_file in state.get("worker_files", []):
+                try:
+                    with open(worker_file["progress_path"], "r", encoding="utf-8") as stream:
+                        payload = json.load(stream)
+                    current = int(payload.get("current", 0))
+                    total = max(1, int(payload.get("total", worker_file["total"])))
+                    previous = int(worker_file["current"])
+                    delta = max(0, current - previous)
+                    if delta:
+                        progress_events.append((now, float(delta)))
+                    worker_file.update(current=current, total=total)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
+                current_total += int(worker_file["current"])
+                expected_total += int(worker_file["total"])
+                try:
+                    with open(worker_file["log_path"], "r", encoding="utf-8") as stream:
+                        stream.seek(worker_file["log_offset"])
+                        additions = stream.read()
+                        worker_file["log_offset"] = stream.tell()
+                    for line in additions.splitlines():
+                        log(line)
+                except OSError:
+                    pass
+            state.update(
+                current=current_total,
+                total=max(1, expected_total or int(state["total"])),
+                last_time=now,
+            )
+
+    def schedule_cache_item(item_index: int, snapshot: SnapshotInput, dimension: str) -> None:
+        nonlocal total_skipped, total_failed
+        dim_label = dimension.replace("minecraft:", "").replace("the_", "")
+        item_label = f"{snapshot.display_name} [{dim_label}]" if len(dimensions) > 1 else snapshot.display_name
+        progress_path = os.path.join(job_dir, f"progress_{item_index:04d}.json")
+        log_path = os.path.join(job_dir, f"worker_{item_index:04d}.log")
+        state: Dict[str, Any] = {
+            "current": 0, "total": 5000, "last_time": time.time(),
+            "finished": False, "worker_files": [], "item_label": item_label,
+        }
+        progress_state[item_index] = state
+        try:
+            source_path = snapshot.raw_path or snapshot.path
+            cache_path = sidecar_cache_path(source_path, dimension, cache_mode)
+            estimated_chunks = (
+                max(1, int(os.path.getsize(source_path) / 20000))
+                if os.path.isfile(source_path) else 5000
+            )
+            state["total"] = estimated_chunks
+            if os.path.isfile(cache_path) and _cache_matches_requested_settings(
+                cache_path, source_path, cache_mode, dimension, y_min, y_max
+            ):
+                log(f"Skipping up-to-date cache: {item_label}")
+                state.update(finished=True, current=estimated_chunks)
+                total_skipped += 1
+                emit_progress()
+                return
+            msgq.put(("status", (
+                f"Building cache: {item_label}",
+                f"Mode: {cache_mode} | Y=[{y_min},{y_max}] | {worker_count} process workers",
+            )))
+            if pool is None:
+                raise RuntimeError("Cache process pool is unavailable.")
+            if shards_per_job > 1:
+                plan = _prepare_snapshot_cache_shards(
+                    source_path,
+                    snapshot.display_name,
+                    dimension,
+                    None,
+                    shards_per_job,
+                    cancel_event,
+                    log,
+                )
+                shard_plans[item_index] = plan
+                shards = plan["shards"]
+                shard_paths = [
+                    os.path.join(plan["tmpdir"], f"cache_shard_{shard_index:02d}.wmtt4mc")
+                    for shard_index in range(len(shards))
+                ]
+                group = {
+                    "item_index": item_index,
+                    "item_label": item_label,
+                    "cache_path": cache_path,
+                    "source_path": source_path,
+                    "shards": shards,
+                    "shard_paths": shard_paths,
+                    "results": {},
+                    "expected": len(shards),
+                    "merge": len(shards) > 1,
+                }
+                shard_groups[item_index] = group
+                state["worker_files"] = []
+                state["total"] = max(1, sum(len(shard["coords"]) for shard in shards))
+                for shard_index, shard in enumerate(shards):
+                    shard_progress = os.path.join(
+                        job_dir, f"progress_{item_index:04d}_{shard_index:02d}.json"
+                    )
+                    shard_log = os.path.join(
+                        job_dir, f"worker_{item_index:04d}_{shard_index:02d}.log"
+                    )
+                    state["worker_files"].append({
+                        "progress_path": shard_progress,
+                        "log_path": shard_log,
+                        "log_offset": 0,
+                        "current": 0,
+                        "total": max(1, len(shard["coords"])),
+                    })
+                    shard_output = shard_paths[shard_index] if group["merge"] else cache_path
+                    future = pool.submit(
+                        _build_snapshot_cache_process,
+                        snapshot, cache_mode, dimension, y_min, y_max,
+                        bool(stop_on_bad_chunk_data), shard_output, None, False,
+                        shard_progress, cancel_path, shard_log,
+                        shard["world_root"], list(shard["coords"]),
+                    )
+                    futures[future] = {
+                        "item_index": item_index,
+                        "item_label": item_label,
+                        "shard_index": shard_index,
+                    }
+            else:
+                state["worker_files"] = [{
+                    "progress_path": progress_path,
+                    "log_path": log_path,
+                    "log_offset": 0,
+                    "current": 0,
+                    "total": max(1, estimated_chunks),
+                }]
+                future = pool.submit(
+                    _build_snapshot_cache_process,
+                    snapshot, cache_mode, dimension, y_min, y_max,
+                    bool(stop_on_bad_chunk_data), cache_path, None, False,
+                    progress_path, cancel_path, log_path,
+                )
+                futures[future] = {
+                    "item_index": item_index,
+                    "item_label": item_label,
+                    "cache_path": cache_path,
+                }
+        except Exception as exc:
+            state.update(finished=True, current=state["total"])
+            total_failed += 1
+            log(
+                f"Cache setup failed for {item_label} ({dimension}): "
+                f"{type(exc).__name__}: {exc}"
+            )
+            emit_progress()
 
     pool = None
     try:
@@ -10460,35 +10737,7 @@ def cache_build_worker(
         log(f"Cache process pool: {worker_count} worker(s) (target ~85% CPU).")
 
         for item_index, snapshot, dimension in work_items:
-            source_path = snapshot.raw_path or snapshot.path
-            cache_path = sidecar_cache_path(source_path, dimension, cache_mode)
-            dim_label = dimension.replace("minecraft:", "").replace("the_", "")
-            item_label = f"{snapshot.display_name} [{dim_label}]" if len(dimensions) > 1 else snapshot.display_name
-            progress_path = os.path.join(job_dir, f"progress_{item_index:04d}.json")
-            log_path = os.path.join(job_dir, f"worker_{item_index:04d}.log")
-            estimated_chunks = max(1, int(os.path.getsize(source_path) / 20000)) if os.path.isfile(source_path) else 5000
-            progress_state[item_index] = {
-                "current": 0, "total": estimated_chunks, "last_time": time.time(),
-                "finished": False, "progress_path": progress_path, "log_path": log_path,
-                "log_offset": 0, "item_label": item_label,
-            }
-            if os.path.isfile(cache_path) and _cache_matches_requested_settings(cache_path, source_path, cache_mode, dimension, y_min, y_max):
-                log(f"Skipping up-to-date cache: {item_label}")
-                progress_state[item_index].update(finished=True, current=estimated_chunks)
-                total_skipped += 1
-                emit_progress()
-                continue
-            msgq.put(("status", (
-                f"Building cache: {item_label}",
-                f"Mode: {cache_mode} | Y=[{y_min},{y_max}] | {worker_count} process workers",
-            )))
-            future = pool.submit(
-                _build_snapshot_cache_process,
-                snapshot, cache_mode, dimension, y_min, y_max,
-                bool(stop_on_bad_chunk_data), cache_path, None, False,
-                progress_path, cancel_path, log_path,
-            )
-            futures[future] = (item_index, item_label, cache_path, progress_path, log_path)
+            schedule_cache_item(item_index, snapshot, dimension)
 
         pending = set(futures)
         while pending:
@@ -10496,6 +10745,7 @@ def cache_build_worker(
                 Path(cancel_path).touch()
                 for future in pending:
                     future.cancel()
+                _force_stop_registered_pools(log_cb=log)
                 break
             poll_worker_files()
             emit_progress()
@@ -10505,8 +10755,76 @@ def cache_build_worker(
                 continue
             for future in completed:
                 pending.remove(future)
-                item_index, item_label, cache_path, _progress_path, _log_path = futures[future]
+                future_info = futures.pop(future)
+                item_index = future_info["item_index"]
+                item_label = future_info["item_label"]
                 state = progress_state[item_index]
+                shard_group = shard_groups.get(item_index)
+                if shard_group is not None and "shard_index" in future_info:
+                    try:
+                        shard_group["results"][future_info["shard_index"]] = future.result()
+                    except Exception as exc:
+                        shard_group["results"][future_info["shard_index"]] = exc
+                    if len(shard_group["results"]) == shard_group["expected"]:
+                        try:
+                            errors = [
+                                result for result in shard_group["results"].values()
+                                if isinstance(result, BaseException)
+                            ]
+                            if errors:
+                                raise errors[0]
+                            shard_results = [
+                                shard_group["results"][index]
+                                for index in range(shard_group["expected"])
+                            ]
+                            if shard_group["merge"]:
+                                coords = [
+                                    coord for shard in shard_group["shards"]
+                                    for coord in shard["coords"]
+                                ]
+                                cache_stats = _merge_shard_cache_files(
+                                    shard_group["cache_path"],
+                                    shard_group["shard_paths"],
+                                    shard_group["source_path"],
+                                    cache_mode,
+                                    dimension,
+                                    y_min,
+                                    y_max,
+                                    coords,
+                                    None,
+                                    False,
+                                )
+                                cache_stats["chunks_skipped"] = max(
+                                    0,
+                                    int(cache_stats["total_chunks"])
+                                    - int(cache_stats["chunks_written"]),
+                                )
+                            else:
+                                _built_path, cache_stats = shard_results[0]
+                            total_built += 1
+                            state.update(finished=True, current=state["total"])
+                            skipped_n = int(cache_stats.get("chunks_skipped", 0) or 0)
+                            total_n = int(cache_stats.get("total_chunks", 0) or 0)
+                            if skipped_n and total_n:
+                                problem_files.append({
+                                    "file": item_label,
+                                    "skipped_chunks": skipped_n,
+                                    "total_chunks": total_n,
+                                    "skipped_percent": float(
+                                        cache_stats.get("skipped_percent", 0.0) or 0.0
+                                    ),
+                                    "reasons": dict(cache_stats.get("skipped_by_reason", {})),
+                                })
+                        except Exception as exc:
+                            state.update(finished=True, current=state["total"])
+                            total_failed += 1
+                            log(
+                                f"Cache build failed for {item_label}: "
+                                f"{type(exc).__name__}: {exc}"
+                            )
+                        shard_groups.pop(item_index, None)
+                    emit_progress()
+                    continue
                 try:
                     _built_path, cache_stats = future.result()
                     total_built += 1
@@ -10555,7 +10873,25 @@ def cache_build_worker(
                 pool.shutdown(wait=not cancel_event.is_set(), cancel_futures=cancel_event.is_set())
             except Exception:
                 pass
-        shutil.rmtree(job_dir, ignore_errors=True)
+        for plan in shard_plans.values():
+            try:
+                shutil.rmtree(plan["tmpdir"])
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log(
+                    f"[CACHE CLEANUP] Could not remove cache shard folder "
+                    f"{plan['tmpdir']}: {type(exc).__name__}: {exc}"
+                )
+        try:
+            shutil.rmtree(job_dir)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log(
+                f"[CACHE CLEANUP] Could not remove temporary cache job folder "
+                f"{job_dir}: {type(exc).__name__}: {exc}"
+            )
 
 
 def debug_one_chunk_worker(
@@ -13686,6 +14022,7 @@ class App(tk.Tk):
 
     def on_close(self):
         if not (self.worker_thread and self.worker_thread.is_alive()):
+            _force_stop_registered_pools(log_cb=lambda m: self._log(m, "timelapse"))
             self.destroy()
             return
 
